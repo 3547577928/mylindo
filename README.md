@@ -38,6 +38,13 @@ and App menu items. `Cmd +/-/0` (and Ctrl+mouse wheel) zoom the page.
 The toolbar follows the system dark mode and is injected into a closed
 Shadow DOM, so the websites' page styles do not affect it.
 
+主题菜单提供**跟随系统**、**浅色模式**和**深色模式**。选择会同时更新
+应用窗口、系统菜单和浮动工具栏，并保存到设置文件中。深色模式使用纯黑窗口
+背景，跟随系统时，系统主题
+变化会自动反映到应用界面。
+
+macOS 窗口使用系统 Sidebar 毛玻璃材质，站点切换时使用原生窗口淡入动画。
+
 ## Prerequisites
 
 - macOS 11+

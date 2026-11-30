@@ -1,11 +1,21 @@
 use std::sync::Mutex;
 
+#[cfg(target_os = "macos")]
+use objc2_app_kit::{NSAnimatablePropertyContainer, NSAnimationContext, NSWindow, NSWorkspace};
+#[cfg(target_os = "macos")]
+use tauri::window::{Effect, EffectsBuilder};
 use tauri::{
     menu::{AboutMetadata, MenuBuilder, MenuItem, SubmenuBuilder},
     webview::{PageLoadEvent, WebviewWindowBuilder},
-    AppHandle, LogicalPosition, LogicalSize, Manager, RunEvent, Url, WebviewUrl, WebviewWindow,
-    WindowEvent,
+    window::Color,
+    AppHandle, LogicalPosition, LogicalSize, Manager, RunEvent, Theme, Url, WebviewUrl,
+    WebviewWindow, WindowEvent,
 };
+
+#[cfg(target_os = "macos")]
+fn window_glass() -> tauri::utils::config::WindowEffectsConfig {
+    EffectsBuilder::new().effect(Effect::Sidebar).build()
+}
 
 // Supported sites. Only the active site's window exists at launch; the rest
 // are created on first switch and then kept for the whole session, so every
@@ -89,6 +99,47 @@ impl Site {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ThemeMode {
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeMode {
+    fn persist_key(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    fn from_persisted(key: &str) -> Self {
+        match key {
+            "light" => Self::Light,
+            "dark" => Self::Dark,
+            _ => Self::System,
+        }
+    }
+
+    fn tauri_theme(self) -> Option<Theme> {
+        match self {
+            Self::System => None,
+            Self::Light => Some(Theme::Light),
+            Self::Dark => Some(Theme::Dark),
+        }
+    }
+
+    fn css_value(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+}
+
 fn site_for_url(url: &Url) -> Option<Site> {
     if url.scheme() != "https" {
         return None;
@@ -111,6 +162,8 @@ struct AppState {
     active: Site,
     /// Whether the floating toolbar is shown, remembered across restarts.
     show_toolbar: bool,
+    /// Theme preference remembered across restarts. System follows the OS.
+    theme_mode: ThemeMode,
     /// Last URL each site was left on, reported by the toolbar script;
     /// remembered across restarts so a site reopens where reading stopped.
     site_urls: std::collections::BTreeMap<Site, Url>,
@@ -132,7 +185,14 @@ const TOOLBAR_SCRIPT: &str = r#"
     host.id = '__linuxdo_desktop_toolbar';
     // Anchored to the bottom so the sites' own top navigation bars stay
     // visible and clickable; both child pills position within this host.
-    host.style.cssText = 'position:fixed;bottom:16px;left:0;right:0;height:46px;z-index:2147483647;pointer-events:none;';
+    host.style.cssText = 'position:fixed !important;bottom:16px !important;left:0 !important;right:0 !important;height:46px !important;z-index:2147483647 !important;pointer-events:none !important;visibility:visible !important;opacity:1 !important;';
+    host.dataset.theme = window.__linuxdo_desktop_theme || 'system';
+    if (window.__linuxdo_desktop_macos) host.dataset.macos = '';
+    if (window.__linuxdo_desktop_toolbar_hidden) {
+      host.style.setProperty('display', 'none', 'important');
+    } else {
+      host.style.setProperty('display', 'block', 'important');
+    }
     host.tabIndex = -1;
     const shadow = host.attachShadow({ mode: 'closed' });
     shadow.innerHTML = `
@@ -233,6 +293,42 @@ const TOOLBAR_SCRIPT: &str = r#"
           button:active { background: rgba(120, 160, 220, .28); }
           select { border-color: rgba(255, 255, 255, .16); color: #d7dce5; background: #2a2f3a; }
         }
+        :host([data-theme="dark"]) .address, :host([data-theme="dark"]) .toolbar {
+          border-color: rgba(255, 255, 255, .16); color: #8b95a6;
+          background: #000;
+          box-shadow: 0 4px 18px rgba(0, 0, 0, .55);
+        }
+        :host([data-theme="dark"]) .address { background: #000; }
+        :host([data-theme="dark"]) .address input, :host([data-theme="dark"]) button { color: #d7dce5; }
+        :host([data-theme="dark"]) select { border-color: rgba(255, 255, 255, .16); color: #d7dce5; background: #000; }
+        :host([data-theme="dark"]) button:hover { background: rgba(120, 160, 220, .18); }
+        :host([data-theme="dark"]) button:active { background: rgba(120, 160, 220, .28); }
+        :host([data-theme="light"]) .address, :host([data-theme="light"]) .toolbar {
+          border-color: rgba(20, 28, 40, .14); color: #657082;
+          background: rgba(255, 255, 255, .94);
+          box-shadow: 0 4px 18px rgba(20, 28, 40, .22);
+        }
+        :host([data-theme="light"]) .address { background: rgba(255, 255, 255, .96); }
+        :host([data-theme="light"]) .address input, :host([data-theme="light"]) button { color: #273142; }
+        :host([data-theme="light"]) select { border-color: rgba(20, 28, 40, .14); color: #273142; background: #fff; }
+        @media not all and (prefers-reduced-transparency: reduce) {
+          :host([data-macos]) .address, :host([data-macos]) .toolbar {
+            -webkit-backdrop-filter: blur(20px) saturate(150%);
+            backdrop-filter: blur(20px) saturate(150%);
+          }
+          :host([data-macos][data-theme="system"]) :is(.address, .toolbar),
+          :host([data-macos][data-theme="light"]) :is(.address, .toolbar) {
+            background: rgba(255, 255, 255, .72);
+          }
+          :host([data-macos][data-theme="dark"]) :is(.address, .toolbar) {
+            background: rgba(0, 0, 0, .88);
+          }
+          @media (prefers-color-scheme: dark) {
+            :host([data-macos][data-theme="system"]) :is(.address, .toolbar) {
+              background: rgba(0, 0, 0, .88);
+            }
+          }
+        }
       </style>
       <div class="address">
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M3 12h18M12 3c5 5 5 13 0 18-5-5-5-13 0-18Z" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
@@ -324,6 +420,14 @@ const TOOLBAR_SCRIPT: &str = r#"
     document.documentElement.appendChild(host);
   };
 
+  // Some external pages replace their document body or documentElement after
+  // navigation. Keep the app controls alive when that happens, rather than
+  // leaving the webview without a way back to the original post.
+  const observer = new MutationObserver(() => {
+    if (!document.getElementById('__linuxdo_desktop_toolbar')) mount();
+  });
+  observer.observe(document, { childList: true, subtree: true });
+
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', mount, { once: true });
   } else {
@@ -342,8 +446,8 @@ struct WindowOrigin {
 fn visible_window_origin(app: &AppHandle) -> Option<WindowOrigin> {
     let outgoing = Site::all()
         .into_iter()
-        .find_map(|site| app.get_webview_window(site.label()))
-        .filter(|window| window.is_visible().unwrap_or(false))?;
+        .filter_map(|site| app.get_webview_window(site.label()))
+        .find(|window| window.is_visible().unwrap_or(false))?;
     let scale = outgoing.scale_factor().ok()?;
     let size = outgoing.inner_size().ok()?.to_logical::<f64>(scale);
     let position = outgoing.outer_position().ok()?.to_logical::<f64>(scale);
@@ -362,6 +466,10 @@ fn build_site_window(
 ) -> tauri::Result<WebviewWindow> {
     let navigation_app = app.clone();
     let navigation_label = site.label().to_owned();
+    let theme_mode = app
+        .try_state::<SharedState>()
+        .map(|state| state.lock().unwrap().theme_mode)
+        .unwrap_or(ThemeMode::System);
     let mut builder = WebviewWindowBuilder::new(app, site.label(), WebviewUrl::External(url))
         .title(site.title())
         .inner_size(1280.0, 820.0)
@@ -369,6 +477,18 @@ fn build_site_window(
         .resizable(true)
         .accept_first_mouse(true)
         .visible(false);
+    if theme_mode == ThemeMode::Dark {
+        builder = builder.background_color(Color(0, 0, 0, 255));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Let the native visual-effect view show through the window surface.
+        // Site pages still paint their own content above it.
+        builder = builder.transparent(true);
+        if theme_mode != ThemeMode::Dark {
+            builder = builder.effects(window_glass());
+        }
+    }
     // New windows inherit the visible window's geometry at construction:
     // resizing a never-shown window is unreliable on macOS. First launch (no
     // origin) centers instead.
@@ -383,21 +503,24 @@ fn build_site_window(
         }
         None => builder = builder.center(),
     }
-    builder
+    let window = builder
         .zoom_hotkeys_enabled(true)
-        .initialization_script(TOOLBAR_SCRIPT)
+        .initialization_script(format!(
+            "window.__linuxdo_desktop_macos = {};\n{TOOLBAR_SCRIPT}",
+            cfg!(target_os = "macos")
+        ))
         .on_page_load(move |window, payload| {
             if payload.event() != PageLoadEvent::Finished {
                 return;
             }
             let app = window.app_handle();
-            let (active, show_toolbar) = app
+            let (active, show_toolbar, theme_mode) = app
                 .try_state::<SharedState>()
                 .map(|state| {
                     let state = state.lock().unwrap();
-                    (state.active, state.show_toolbar)
+                    (state.active, state.show_toolbar, state.theme_mode)
                 })
-                .unwrap_or((Site::LinuxDo, true));
+                .unwrap_or((Site::LinuxDo, true, ThemeMode::System));
             // First paint: show only the window that is supposed to be the
             // active site; the hidden one stays hidden until a site switch.
             if active.label() == window.label() && !window.is_visible().unwrap_or(true) {
@@ -406,8 +529,21 @@ fn build_site_window(
             }
             // The toolbar host is recreated on each top-level navigation;
             // re-apply the remembered visibility.
+            let _ = window.eval(format!(
+                "window.__linuxdo_desktop_toolbar_hidden = {};",
+                if show_toolbar { "false" } else { "true" }
+            ));
+            let _ = window.eval(format!(
+                "window.__linuxdo_desktop_theme = '{}';",
+                theme_mode.css_value()
+            ));
+            let _ = window.eval(TOOLBAR_SCRIPT);
+            let _ = window.eval(format!(
+                "document.getElementById('__linuxdo_desktop_toolbar')?.setAttribute('data-theme', '{}');",
+                theme_mode.css_value()
+            ));
             if !show_toolbar {
-                let _ = window.eval("document.getElementById('__linuxdo_desktop_toolbar')?.style.setProperty('display','none');");
+                let _ = window.eval("document.getElementById('__linuxdo_desktop_toolbar')?.style.setProperty('display','none','important');");
             }
         })
         .on_navigation(move |target| {
@@ -463,7 +599,11 @@ fn build_site_window(
                 tauri::webview::NewWindowResponse::Deny
             }
         })
-        .build()
+        .build()?;
+    if theme_mode == ThemeMode::System && window.theme().ok() == Some(Theme::Dark) {
+        set_window_background(&window, true);
+    }
+    Ok(window)
 }
 
 /// Show `target`'s window and hide every other site window. The window is
@@ -485,16 +625,14 @@ fn reveal_site_window(app: &AppHandle, target: Site, url: Option<Url>) -> tauri:
             return Ok(());
         }
         sync_visible_geometry(app, &incoming)?;
-        incoming.show()?;
-        incoming.set_focus()?;
+        show_site_window(&incoming)?;
     } else {
         let resume = url
             .or_else(|| resume_url(app, target))
             .unwrap_or_else(|| target.home_url().parse().expect("valid site URL"));
         let origin = visible_window_origin(app);
         let incoming = build_site_window(app, target, resume, origin)?;
-        incoming.show()?;
-        incoming.set_focus()?;
+        show_site_window(&incoming)?;
     }
     for site in Site::all() {
         if site != target {
@@ -507,6 +645,30 @@ fn reveal_site_window(app: &AppHandle, target: Site, url: Option<Url>) -> tauri:
         state.lock().unwrap().active = target;
     }
     Ok(())
+}
+
+fn show_site_window(window: &WebviewWindow) -> tauri::Result<()> {
+    #[cfg(target_os = "macos")]
+    if !NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion() {
+        if let Ok(native) = window.ns_window() {
+            // Site switching runs on the main thread. Tauri returns a pointer
+            // to this window's NSWindow, which stays alive during the call.
+            let native = unsafe { &*native.cast::<NSWindow>() };
+            native.setAlphaValue(0.78);
+            let shown = window.show().and_then(|()| window.set_focus());
+            if shown.is_ok() {
+                NSAnimationContext::beginGrouping();
+                NSAnimationContext::currentContext().setDuration(0.18);
+                native.animator().setAlphaValue(1.0);
+                NSAnimationContext::endGrouping();
+            } else {
+                native.setAlphaValue(1.0);
+            }
+            return shown;
+        }
+    }
+    window.show()?;
+    window.set_focus()
 }
 
 /// Carry the visible window's geometry over to `incoming` before it is
@@ -606,6 +768,7 @@ fn load_settings(app: &AppHandle) -> AppState {
     let defaults = AppState {
         active: Site::LinuxDo,
         show_toolbar: true,
+        theme_mode: ThemeMode::System,
         site_urls: std::collections::BTreeMap::new(),
     };
     let Some(path) = settings_path(app) else {
@@ -641,6 +804,11 @@ fn load_settings(app: &AppHandle) -> AppState {
             .get("show_toolbar")
             .and_then(|v| v.as_bool())
             .unwrap_or(true),
+        theme_mode: value
+            .get("theme_mode")
+            .and_then(|v| v.as_str())
+            .map(ThemeMode::from_persisted)
+            .unwrap_or(ThemeMode::System),
         site_urls,
     }
 }
@@ -662,6 +830,7 @@ fn save_settings(app: &AppHandle, state: &AppState) {
     let text = serde_json::json!({
         "active": state.active.persist_key(),
         "show_toolbar": state.show_toolbar,
+        "theme_mode": state.theme_mode.persist_key(),
         "site_urls": site_urls,
     })
     .to_string();
@@ -721,11 +890,48 @@ fn apply_toolbar_visibility(app: &AppHandle, visible: bool) {
         let Some(window) = app.get_webview_window(site.label()) else {
             continue;
         };
-        let display = if visible { "''" } else { "'none'" };
+        let display = if visible { "'block'" } else { "'none'" };
+        let hidden = !visible;
         let _ = window.eval(format!(
             "(() => {{ \
                const host = document.getElementById('__linuxdo_desktop_toolbar'); \
-               if (host) host.style.display = {display}; \
+               window.__linuxdo_desktop_toolbar_hidden = {hidden}; \
+               if (host) host.style.setProperty('display', {display}, 'important'); \
+             }})();"
+        ));
+    }
+}
+
+fn set_window_background(window: &WebviewWindow, dark: bool) {
+    let background = dark.then_some(Color(0, 0, 0, 255));
+    #[cfg(target_os = "macos")]
+    let background = background.or(Some(Color(0, 0, 0, 0)));
+    let _ = window.set_background_color(background);
+    #[cfg(target_os = "macos")]
+    let _ = window.set_effects((!dark).then(window_glass));
+}
+
+fn apply_theme(app: &AppHandle, mode: ThemeMode) {
+    app.set_theme(mode.tauri_theme());
+    let css_value = mode.css_value();
+    for site in Site::all() {
+        let Some(window) = app.get_webview_window(site.label()) else {
+            continue;
+        };
+        let dark_background = match mode {
+            ThemeMode::Dark => true,
+            ThemeMode::Light => false,
+            ThemeMode::System => window
+                .theme()
+                .map(|theme| theme == Theme::Dark)
+                .unwrap_or(false),
+        };
+        set_window_background(&window, dark_background);
+        let _ = window.eval(format!(
+            "(() => {{ \
+               window.__linuxdo_desktop_theme = '{css_value}'; \
+               const host = document.getElementById('__linuxdo_desktop_toolbar'); \
+               if (host) host.dataset.theme = '{css_value}'; \
              }})();"
         ));
     }
@@ -790,6 +996,14 @@ fn build_app_menu(app: &AppHandle) -> tauri::Result<()> {
         true,
         Some("CmdOrCtrl+Shift+B"),
     )?;
+    let theme_system = MenuItem::with_id(app, "theme-system", "跟随系统", true, None::<&str>)?;
+    let theme_light = MenuItem::with_id(app, "theme-light", "浅色模式", true, None::<&str>)?;
+    let theme_dark = MenuItem::with_id(app, "theme-dark", "深色模式", true, None::<&str>)?;
+    let theme_menu = SubmenuBuilder::new(app, "主题")
+        .item(&theme_system)
+        .item(&theme_light)
+        .item(&theme_dark)
+        .build()?;
 
     let view_menu = SubmenuBuilder::new(app, "显示")
         .item(&reload)
@@ -800,6 +1014,7 @@ fn build_app_menu(app: &AppHandle) -> tauri::Result<()> {
         .item(&focus_address)
         .item(&open_external)
         .item(&toggle_toolbar)
+        .item(&theme_menu)
         .separator()
         .fullscreen()
         .build()?;
@@ -885,6 +1100,21 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
             drop(state);
             apply_toolbar_visibility(app, visible);
         }
+        "theme-system" | "theme-light" | "theme-dark" => {
+            let mode = match id {
+                "theme-light" => ThemeMode::Light,
+                "theme-dark" => ThemeMode::Dark,
+                _ => ThemeMode::System,
+            };
+            let Some(state) = app.try_state::<SharedState>() else {
+                return;
+            };
+            let mut state = state.lock().unwrap();
+            state.theme_mode = mode;
+            save_settings(app, &state);
+            drop(state);
+            apply_theme(app, mode);
+        }
         id if id.starts_with("site-") => {
             let Some(site) = Site::from_persisted(id.trim_start_matches("site-")) else {
                 return;
@@ -906,11 +1136,13 @@ pub fn run() {
         .setup(|app| {
             let settings = load_settings(app.handle());
             let show_toolbar = settings.show_toolbar;
+            let theme_mode = settings.theme_mode;
             let active = settings.active;
 
             // Manage state before building windows: the page-load handler
             // reads it to decide which site's window may show itself.
             app.manage(Mutex::new(settings));
+            apply_theme(app.handle(), theme_mode);
 
             // Lazy windows: only the remembered (or default) site's window
             // exists at launch, reopening the page that site was last left
@@ -931,6 +1163,19 @@ pub fn run() {
             handle_menu_event(app, event.id().as_ref());
         })
         .on_window_event(|window, event| {
+            if let WindowEvent::ThemeChanged(theme) = event {
+                let app = window.app_handle();
+                let follows_system = app
+                    .try_state::<SharedState>()
+                    .map(|state| state.lock().unwrap().theme_mode == ThemeMode::System)
+                    .unwrap_or(false);
+                if follows_system {
+                    if let Some(webview) = app.get_webview_window(window.label()) {
+                        set_window_background(&webview, *theme == Theme::Dark);
+                    }
+                }
+                return;
+            }
             if !matches!(event, WindowEvent::Focused(true)) {
                 return;
             }
@@ -1066,5 +1311,18 @@ mod tests {
                 "deep link should navigate the target window: {url}"
             );
         }
+    }
+
+    #[test]
+    fn theme_modes_have_stable_persistence_keys() {
+        for (mode, key) in [
+            (ThemeMode::System, "system"),
+            (ThemeMode::Light, "light"),
+            (ThemeMode::Dark, "dark"),
+        ] {
+            assert_eq!(mode.persist_key(), key);
+            assert_eq!(ThemeMode::from_persisted(key), mode);
+        }
+        assert_eq!(ThemeMode::from_persisted("unknown"), ThemeMode::System);
     }
 }
