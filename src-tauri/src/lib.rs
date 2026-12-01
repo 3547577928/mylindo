@@ -7,8 +7,6 @@ use objc2_app_kit::{
     NSAnimatablePropertyContainer, NSAnimationContext, NSAppearance, NSAppearanceCustomization,
     NSAppearanceNameDarkAqua, NSApplication, NSView, NSWindow, NSWorkspace,
 };
-#[cfg(target_os = "macos")]
-use tauri::window::{Effect, EffectsBuilder};
 use tauri::{
     menu::{AboutMetadata, MenuBuilder, MenuItem, SubmenuBuilder},
     webview::{PageLoadEvent, WebviewWindowBuilder},
@@ -16,11 +14,6 @@ use tauri::{
     AppHandle, LogicalPosition, LogicalSize, Manager, RunEvent, Theme, Url, WebviewUrl,
     WebviewWindow, WindowEvent,
 };
-
-#[cfg(target_os = "macos")]
-fn window_glass() -> tauri::utils::config::WindowEffectsConfig {
-    EffectsBuilder::new().effect(Effect::Sidebar).build()
-}
 
 // Supported sites. Only the active site's window exists at launch; the rest
 // are created on first switch and then kept for the whole session, so every
@@ -253,7 +246,6 @@ const TOOLBAR_SCRIPT: &str = r#"
     // Anchored to the bottom so the sites' own top navigation bars stay
     // visible and clickable; both child pills position within this host.
     host.style.cssText = 'position:fixed !important;bottom:16px !important;left:0 !important;right:0 !important;height:46px !important;z-index:2147483647 !important;pointer-events:none !important;visibility:visible !important;opacity:1 !important;';
-    if (window.__linuxdo_desktop_macos) host.dataset.macos = '';
     if (window.__linuxdo_desktop_toolbar_hidden) {
       host.style.setProperty('display', 'none', 'important');
     } else {
@@ -277,7 +269,7 @@ const TOOLBAR_SCRIPT: &str = r#"
           padding: 0 14px;
           border: 1px solid rgba(20, 28, 40, .14);
           border-radius: 12px;
-          background: rgba(255, 255, 255, .96);
+          background: #fff;
           box-shadow: 0 4px 18px rgba(20, 28, 40, .12);
           color: #657082;
           pointer-events: auto;
@@ -312,10 +304,8 @@ const TOOLBAR_SCRIPT: &str = r#"
           padding: 5px;
           border: 1px solid rgba(20, 28, 40, .14);
           border-radius: 12px;
-          background: rgba(255, 255, 255, .94);
+          background: #fff;
           box-shadow: 0 4px 18px rgba(20, 28, 40, .22);
-          -webkit-backdrop-filter: blur(12px);
-          backdrop-filter: blur(12px);
           font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
         }
         button {
@@ -362,37 +352,11 @@ const TOOLBAR_SCRIPT: &str = r#"
         :host([data-theme="dark"]) button:active { background: rgba(120, 160, 220, .28); }
         :host([data-theme="light"]) .address, :host([data-theme="light"]) .toolbar {
           border-color: rgba(20, 28, 40, .14); color: #657082;
-          background: rgba(255, 255, 255, .94);
+          background: #fff;
           box-shadow: 0 4px 18px rgba(20, 28, 40, .22);
         }
-        :host([data-theme="light"]) .address { background: rgba(255, 255, 255, .96); }
         :host([data-theme="light"]) .address input, :host([data-theme="light"]) button { color: #273142; }
         :host([data-theme="light"]) select { border-color: rgba(20, 28, 40, .14); color: #273142; background: #fff; }
-        @media not all and (prefers-reduced-transparency: reduce) {
-          :host([data-macos]) .address, :host([data-macos]) .toolbar {
-            -webkit-backdrop-filter: blur(20px) saturate(150%);
-            backdrop-filter: blur(20px) saturate(150%);
-          }
-          :host([data-macos][data-theme="light"]) :is(.address, .toolbar) {
-            background: rgba(255, 255, 255, .72);
-          }
-          :host([data-macos][data-theme="dark"]) :is(.address, .toolbar) {
-            background: rgba(0, 0, 0, .88);
-          }
-        }
-        :host([data-macos]) .address,
-        :host([data-macos]) .toolbar {
-          -webkit-backdrop-filter: blur(28px) saturate(180%);
-          backdrop-filter: blur(28px) saturate(180%);
-          background-clip: padding-box;
-          border-color: rgba(255, 255, 255, .28);
-          box-shadow: 0 10px 34px rgba(0, 0, 0, .22), inset 0 0 0 .5px rgba(255, 255, 255, .24);
-        }
-        :host([data-macos][data-theme="dark"]) .address,
-        :host([data-macos][data-theme="dark"]) .toolbar {
-          background: rgba(12, 12, 12, .78);
-          border-color: rgba(255, 255, 255, .2);
-        }
       </style>
       <div class="address">
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M3 12h18M12 3c5 5 5 13 0 18-5-5-5-13 0-18Z" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
@@ -592,20 +556,7 @@ fn build_site_window(
         .resizable(true)
         .accept_first_mouse(true)
         .visible(false);
-    if theme_mode == ThemeMode::Dark {
-        builder = builder.background_color(Color(0, 0, 0, 255));
-    }
-    #[cfg(target_os = "macos")]
-    {
-        // Let the native visual-effect view show through the window surface.
-        // Site pages still paint their own content above it.
-        builder = builder
-            .transparent(true)
-            .title_bar_style(tauri::TitleBarStyle::Transparent);
-        if theme_mode != ThemeMode::Dark {
-            builder = builder.effects(window_glass());
-        }
-    }
+    builder = builder.background_color(window_background(theme_mode == ThemeMode::Dark));
     // New windows inherit the visible window's geometry at construction:
     // resizing a never-shown window is unreliable on macOS. First launch (no
     // origin) centers instead.
@@ -630,12 +581,10 @@ fn build_site_window(
     alias.set_host(Some(&alias_host)).expect("valid alias");
     let mode = theme_mode.persist_key();
     let toolbar_script = format!(
-        "window.__linuxdo_desktop_macos = {};\n\
-         window.__linuxdo_desktop_site = '{}';\n\
+        "window.__linuxdo_desktop_site = '{}';\n\
          window.__linuxdo_desktop_site_page = ['{}', '{}'].includes(location.origin);\n\
          window.__linuxdo_desktop_theme = '{mode}';\n\
          window.__linuxdo_desktop_toolbar_hidden = {};\n{TOOLBAR_SCRIPT}",
-        cfg!(target_os = "macos"),
         site.home_url(),
         home.origin().ascii_serialization(),
         alias.origin().ascii_serialization(),
@@ -728,7 +677,7 @@ fn build_site_window(
         })
         .build()?;
     if theme_mode == ThemeMode::System && window.theme().ok() == Some(Theme::Dark) {
-        set_window_background(&window, true);
+        let _ = window.set_background_color(Some(window_background(true)));
     }
     Ok(window)
 }
@@ -1078,19 +1027,18 @@ fn apply_toolbar_visibility(app: &AppHandle, visible: bool) {
     }
 }
 
-fn set_window_background(window: &WebviewWindow, dark: bool) {
-    let background = dark.then_some(Color(0, 0, 0, 255));
-    #[cfg(target_os = "macos")]
-    let background = background.or(Some(Color(0, 0, 0, 0)));
-    let _ = window.set_background_color(background);
-    #[cfg(target_os = "macos")]
-    let _ = window.set_effects((!dark).then(window_glass));
+fn window_background(dark: bool) -> Color {
+    if dark {
+        Color(0, 0, 0, 255)
+    } else {
+        Color(255, 255, 255, 255)
+    }
 }
 
 fn sync_window_theme(window: &WebviewWindow, mode: ThemeMode, page_dark: bool) {
     let system_dark = window.theme().ok() == Some(Theme::Dark);
     let dark = mode.is_dark(system_dark, page_dark);
-    set_window_background(window, dark);
+    let _ = window.set_background_color(Some(window_background(dark)));
     #[cfg(target_os = "macos")]
     if let Ok(native) = window.ns_window() {
         // Keep WebKit on the application's appearance when only the native
