@@ -225,13 +225,13 @@ const TOOLBAR_SCRIPT: &str = r#"
   };
   const chromeStyles = document.createElement('style');
   chromeStyles.textContent = `
-    :root[data-linuxdo-desktop-dark]::-webkit-scrollbar { background: #171717; }
+    :root[data-linuxdo-desktop-dark]::-webkit-scrollbar { background: #1a1a1a; }
     :root[data-linuxdo-desktop-dark]::-webkit-scrollbar-thumb {
       background: #575757;
-      border: 3px solid #171717;
+      border: 3px solid #1a1a1a;
       border-radius: 8px;
     }
-    :root[data-linuxdo-desktop-dark]::-webkit-scrollbar-corner { background: #171717; }
+    :root[data-linuxdo-desktop-dark]::-webkit-scrollbar-corner { background: #1a1a1a; }
   `;
   const mount = () => {
     const root = document.documentElement;
@@ -342,12 +342,12 @@ const TOOLBAR_SCRIPT: &str = r#"
         svg { width: 20px; height: 20px; display: block; }
         :host([data-theme="dark"]) .address, :host([data-theme="dark"]) .toolbar {
           border-color: rgba(255, 255, 255, .16); color: #8b95a6;
-          background: #000;
+          background: #1a1a1a;
           box-shadow: 0 4px 18px rgba(0, 0, 0, .55);
         }
         :host([data-theme="dark"]) { color-scheme: dark; }
         :host([data-theme="dark"]) .address input, :host([data-theme="dark"]) button { color: #d7dce5; }
-        :host([data-theme="dark"]) select { border-color: rgba(255, 255, 255, .16); color: #d7dce5; background: #000; }
+        :host([data-theme="dark"]) select { border-color: rgba(255, 255, 255, .16); color: #d7dce5; background: #1a1a1a; }
         :host([data-theme="dark"]) button:hover { background: rgba(120, 160, 220, .18); }
         :host([data-theme="dark"]) button:active { background: rgba(120, 160, 220, .28); }
         :host([data-theme="light"]) .address, :host([data-theme="light"]) .toolbar {
@@ -1029,7 +1029,8 @@ fn apply_toolbar_visibility(app: &AppHandle, visible: bool) {
 
 fn window_background(dark: bool) -> Color {
     if dark {
-        Color(0, 0, 0, 255)
+        // 深色背景与 linux.do 暗色主题的深灰页面保持一致，避免纯黑与窗口边框割裂
+        Color(26, 26, 26, 255)
     } else {
         Color(255, 255, 255, 255)
     }
