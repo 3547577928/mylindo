@@ -1,0 +1,21 @@
+{
+  "identifier": "site-toolbar",
+  "description": "Toolbar appearance for supported sites",
+  "local": false,
+  "remote": {
+    "urls": [
+      "https://linux.do/*",
+      "https://www.linux.do/*",
+      "https://juejin.cn/*",
+      "https://www.juejin.cn/*",
+      "https://v2ex.com/*",
+      "https://www.v2ex.com/*",
+      "https://nodeseek.com/*",
+      "https://www.nodeseek.com/*",
+      "https://segmentfault.com/*",
+      "https://www.segmentfault.com/*"
+    ]
+  },
+  "windows": ["main", "juejin", "v2ex", "nodeseek", "segmentfault"],
+  "permissions": ["allow-set-theme-mode", "allow-report-page-theme"]
+}

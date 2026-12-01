@@ -2,3 +2,13 @@
 identifier = "allow-report-site-url"
 description = "Allows the toolbar script to report the current page URL of each site so the app can remember where reading stopped."
 commands.allow = ["report_site_url"]
+
+[[permission]]
+identifier = "allow-set-theme-mode"
+description = "Allows the toolbar to select the app appearance."
+commands.allow = ["set_theme_mode"]
+
+[[permission]]
+identifier = "allow-report-page-theme"
+description = "Allows the toolbar to report the site's current appearance."
+commands.allow = ["report_page_theme"]

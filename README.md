@@ -35,15 +35,12 @@ Standard macOS menu shortcuts are wired up: `Cmd+R` 刷新, `Cmd+[` / `Cmd+]`
 `Cmd+Shift+E` 在浏览器中打开, plus the usual Edit menu (`Cmd+C/X/V/A/Z`)
 and App menu items. `Cmd +/-/0` (and Ctrl+mouse wheel) zoom the page.
 
-The toolbar follows the system dark mode and is injected into a closed
-Shadow DOM, so the websites' page styles do not affect it.
+底部站点选择器旁和菜单栏的 **显示 → 主题** 都可以切换**跟随系统**、
+**浅色模式**和**深色模式**。应用会记住选择。跟随系统时，如果当前站点
+启用了自己的深色配色，窗口边框、滚动条和工具栏也会变暗。
 
-主题菜单提供**跟随系统**、**浅色模式**和**深色模式**。选择会同时更新
-应用窗口、系统菜单和浮动工具栏，并保存到设置文件中。深色模式使用纯黑窗口
-背景，跟随系统时，系统主题
-变化会自动反映到应用界面。
-
-macOS 窗口使用系统 Sidebar 毛玻璃材质，站点切换时使用原生窗口淡入动画。
+macOS 浅色窗口使用系统毛玻璃材质，底部工具栏使用更强的模糊、饱和度和边缘高光。
+站点窗口会在启动时后台预加载，切换时使用原生窗口淡入动画，减少切换期间的卡顿。
 
 ## Prerequisites
 
