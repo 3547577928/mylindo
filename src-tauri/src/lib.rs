@@ -1,12 +1,22 @@
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex,
+};
 
+#[cfg(target_os = "macos")]
+use std::ptr::NonNull;
+#[cfg(target_os = "macos")]
+use block2::RcBlock;
 #[cfg(target_os = "macos")]
 use objc2::MainThreadMarker;
 #[cfg(target_os = "macos")]
 use objc2_app_kit::{
     NSAnimatablePropertyContainer, NSAnimationContext, NSAppearance, NSAppearanceCustomization,
-    NSAppearanceNameDarkAqua, NSApplication, NSView, NSWindow, NSWorkspace,
+    NSAppearanceNameDarkAqua, NSApplication, NSApplicationDidBecomeActiveNotification, NSView,
+    NSWindow, NSWorkspace,
 };
+#[cfg(target_os = "macos")]
+use objc2_foundation::{NSNotification, NSNotificationCenter, NSOperationQueue};
 use tauri::{
     menu::{AboutMetadata, CheckMenuItem, MenuBuilder, MenuItem, SubmenuBuilder},
     webview::{PageLoadEvent, WebviewWindowBuilder},
@@ -652,7 +662,11 @@ fn build_site_window(
                 .unwrap_or((Site::LinuxDo, true, ThemeMode::System));
             // First paint: show only the window that is supposed to be the
             // active site; the hidden one stays hidden until a site switch.
-            if active.label() == window.label() && !window.is_visible().unwrap_or(true) {
+            if active.label() == window.label()
+                && !WINDOW_SHOWN_ONCE.swap(true, Ordering::Relaxed)
+                && !window.is_visible().unwrap_or(true)
+            {
+                ensure_window_opaque(&window);
                 let _ = window.show();
                 let _ = window.set_focus();
             }
@@ -726,6 +740,85 @@ fn build_site_window(
     Ok(window)
 }
 
+static WINDOW_SHOWN_ONCE: AtomicBool = AtomicBool::new(false);
+
+fn ensure_window_opaque(window: &WebviewWindow) {
+    #[cfg(target_os = "macos")]
+    if let Ok(native) = window.ns_window() {
+        let native = unsafe { &*native.cast::<NSWindow>() };
+        native.setAlphaValue(1.0);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = window;
+}
+
+fn hide_site_window(window: &WebviewWindow) {
+    let _ = window.hide();
+    // Reset alpha so an interrupted fade-in animation never leaves a hidden
+    // window transparent when it is shown again later.
+    ensure_window_opaque(window);
+}
+
+#[cfg(target_os = "macos")]
+fn restore_active_site_window(app: &AppHandle) {
+    let active = app
+        .try_state::<SharedState>()
+        .map(|state| state.lock().unwrap().active)
+        .unwrap_or(Site::LinuxDo);
+    if let Some(mtm) = MainThreadMarker::new() {
+        let ns_app = NSApplication::sharedApplication(mtm);
+        if ns_app.isHidden() {
+            ns_app.unhide(None);
+        }
+        #[allow(deprecated)]
+        ns_app.activateIgnoringOtherApps(true);
+    }
+    if let Some(window) = app.get_webview_window(active.label()) {
+        if window.is_minimized().unwrap_or(false) {
+            let _ = window.unminimize();
+        }
+        ensure_window_opaque(&window);
+        let _ = window.show();
+        let _ = window.set_focus();
+    } else {
+        let _ = reveal_site_window(app, active, None);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn install_macos_activation_observer(app: &AppHandle) {
+    let observer_app = app.clone();
+    let block = RcBlock::new(move |_notification: NonNull<NSNotification>| {
+        if !WINDOW_SHOWN_ONCE.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut has_visible = false;
+        for site in Site::all() {
+            if let Some(window) = observer_app.get_webview_window(site.label()) {
+                if window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false) {
+                    ensure_window_opaque(&window);
+                    has_visible = true;
+                }
+            }
+        }
+        if !has_visible {
+            restore_active_site_window(&observer_app);
+        }
+    });
+    let center = NSNotificationCenter::defaultCenter();
+    let main_queue = NSOperationQueue::mainQueue();
+    let observer = unsafe {
+        center.addObserverForName_object_queue_usingBlock(
+            Some(NSApplicationDidBecomeActiveNotification),
+            None,
+            Some(&main_queue),
+            &block,
+        )
+    };
+    // Keep the observer token alive for the lifetime of the application.
+    std::mem::forget(observer);
+}
+
 /// Show `target`'s window and hide every other site window. The window is
 /// created on first use — loading `url`, else the page that site was last
 /// left on, else its home page — and then stays alive, keeping its scroll
@@ -739,8 +832,12 @@ fn reveal_site_window(app: &AppHandle, target: Site, url: Option<Url>) -> tauri:
             incoming.navigate(url)?;
         }
         if incoming.is_visible().unwrap_or(false) {
-            // Already the visible site (e.g. Cmd+1 while on LinuxDo); the
-            // deep link above was enough.
+            // Already the visible site (e.g. Cmd+1 while on LinuxDo); ensure
+            // it is unminimized and opaque before focusing.
+            if incoming.is_minimized().unwrap_or(false) {
+                let _ = incoming.unminimize();
+            }
+            ensure_window_opaque(&incoming);
             incoming.set_focus()?;
             return Ok(());
         }
@@ -757,7 +854,7 @@ fn reveal_site_window(app: &AppHandle, target: Site, url: Option<Url>) -> tauri:
     for site in Site::all() {
         if site != target {
             if let Some(window) = app.get_webview_window(site.label()) {
-                let _ = window.hide();
+                hide_site_window(&window);
             }
         }
     }
@@ -773,24 +870,34 @@ fn reveal_site_window(app: &AppHandle, target: Site, url: Option<Url>) -> tauri:
 }
 
 fn show_site_window(window: &WebviewWindow) -> tauri::Result<()> {
+    WINDOW_SHOWN_ONCE.store(true, Ordering::Relaxed);
+    if window.is_minimized().unwrap_or(false) {
+        let _ = window.unminimize();
+    }
     #[cfg(target_os = "macos")]
-    if !NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion() {
-        if let Ok(native) = window.ns_window() {
-            // Site switching runs on the main thread. Tauri returns a pointer
-            // to this window's NSWindow, which stays alive during the call.
-            let native = unsafe { &*native.cast::<NSWindow>() };
-            native.setAlphaValue(0.0);
-            let shown = window.show().and_then(|()| window.set_focus());
-            if shown.is_ok() {
-                NSAnimationContext::beginGrouping();
-                NSAnimationContext::currentContext().setDuration(0.26);
-                native.animator().setAlphaValue(1.0);
-                NSAnimationContext::endGrouping();
-            } else {
-                native.setAlphaValue(1.0);
+    {
+        let should_animate = MainThreadMarker::new()
+            .is_some_and(|mtm| NSApplication::sharedApplication(mtm).isActive())
+            && !NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
+        if should_animate {
+            if let Ok(native) = window.ns_window() {
+                // Site switching runs on the main thread. Tauri returns a pointer
+                // to this window's NSWindow, which stays alive during the call.
+                let native = unsafe { &*native.cast::<NSWindow>() };
+                native.setAlphaValue(0.0);
+                let shown = window.show().and_then(|()| window.set_focus());
+                if shown.is_ok() {
+                    NSAnimationContext::beginGrouping();
+                    NSAnimationContext::currentContext().setDuration(0.26);
+                    native.animator().setAlphaValue(1.0);
+                    NSAnimationContext::endGrouping();
+                } else {
+                    native.setAlphaValue(1.0);
+                }
+                return shown;
             }
-            return shown;
         }
+        ensure_window_opaque(window);
     }
     window.show()?;
     window.set_focus()
@@ -1394,6 +1501,8 @@ pub fn run() {
             if !show_toolbar {
                 apply_toolbar_visibility(app.handle(), false);
             }
+            #[cfg(target_os = "macos")]
+            install_macos_activation_observer(app.handle());
 
             Ok(())
         })
@@ -1408,7 +1517,11 @@ pub fn run() {
                 api.prevent_close();
                 #[cfg(target_os = "macos")]
                 {
-                    let _ = window.hide();
+                    if let Some(webview) = window.app_handle().get_webview_window(window.label()) {
+                        hide_site_window(&webview);
+                    } else {
+                        let _ = window.hide();
+                    }
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
@@ -1457,20 +1570,11 @@ pub fn run() {
         .expect("error while running LinuxDo desktop application");
 
     app.run(|app, event| match event {
-        // Clicking the dock icon with every window hidden reveals the
-        // remembered site again. (macOS only; other platforms exit on close.)
+        // Clicking the dock icon with every window hidden (or minimized)
+        // reveals the remembered site again.
         #[cfg(target_os = "macos")]
         RunEvent::Reopen { .. } => {
-            let active = app
-                .try_state::<SharedState>()
-                .map(|state| state.lock().unwrap().active)
-                .unwrap_or(Site::LinuxDo);
-            if let Some(window) = app.get_webview_window(active.label()) {
-                let _ = window.show();
-                let _ = window.set_focus();
-            } else {
-                let _ = reveal_site_window(app, active, None);
-            }
+            restore_active_site_window(app);
         }
         // Fallback exit if every site window is ever destroyed programmatically.
         RunEvent::WindowEvent {
