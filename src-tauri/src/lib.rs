@@ -8,16 +8,16 @@ use objc2_app_kit::{
     NSAppearanceNameDarkAqua, NSApplication, NSView, NSWindow, NSWorkspace,
 };
 use tauri::{
-    menu::{AboutMetadata, MenuBuilder, MenuItem, SubmenuBuilder},
+    menu::{AboutMetadata, CheckMenuItem, MenuBuilder, MenuItem, SubmenuBuilder},
     webview::{PageLoadEvent, WebviewWindowBuilder},
     window::Color,
     AppHandle, LogicalPosition, LogicalSize, Manager, RunEvent, Theme, Url, WebviewUrl,
-    WebviewWindow, WindowEvent,
+    WebviewWindow, WindowEvent, Wry,
 };
 
-// Supported sites. Only the active site's window exists at launch; the rest
-// are created on first switch and then kept for the whole session, so every
-// site keeps its position, history and login state.
+// Supported sites. The active site's window is created first and the remaining
+// site windows are preloaded hidden during startup, then kept alive for the
+// whole session so every site keeps its position, history and login state.
 const LINUXDO_URL: &str = "https://linux.do/";
 const JUEJIN_URL: &str = "https://juejin.cn/";
 const V2EX_URL: &str = "https://v2ex.com/";
@@ -171,6 +171,28 @@ struct AppState {
 
 type SharedState = Mutex<AppState>;
 
+/// Menu check items kept synchronized with `AppState.active` and `AppState.theme_mode`.
+struct MenuState {
+    theme_items: [(ThemeMode, CheckMenuItem<Wry>); 3],
+    site_items: Vec<(Site, CheckMenuItem<Wry>)>,
+}
+
+fn sync_theme_menu(app: &AppHandle, mode: ThemeMode) {
+    if let Some(menu) = app.try_state::<MenuState>() {
+        for (item_mode, item) in &menu.theme_items {
+            let _ = item.set_checked(*item_mode == mode);
+        }
+    }
+}
+
+fn sync_site_menu(app: &AppHandle, active: Site) {
+    if let Some(menu) = app.try_state::<MenuState>() {
+        for (site, item) in &menu.site_items {
+            let _ = item.set_checked(*site == active);
+        }
+    }
+}
+
 // This UI lives in a Shadow DOM so the websites' own CSS cannot restyle the
 // controls. The script is run again after each top-level navigation. The host
 // element is left in the light DOM so Rust can reach it (focus the address
@@ -256,12 +278,24 @@ const TOOLBAR_SCRIPT: &str = r#"
     shadow.innerHTML = `
       <style>
         :host { all: initial; }
+        .bar {
+          box-sizing: border-box;
+          width: 100%;
+          height: 46px;
+          padding: 0 18px;
+          display: flex;
+          align-items: center;
+          gap: 12px;
+          pointer-events: none;
+        }
+        .spacer {
+          flex: 1 1 0;
+          min-width: 0;
+        }
         .address {
           box-sizing: border-box;
-          position: absolute;
-          left: 50%;
-          transform: translateX(-50%);
-          width: min(480px, calc(100vw - 780px));
+          flex: 0 1 480px;
+          min-width: 140px;
           height: 46px;
           display: flex;
           align-items: center;
@@ -293,9 +327,14 @@ const TOOLBAR_SCRIPT: &str = r#"
           text-overflow: ellipsis;
           font: 13px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
         }
+        .toolbar-wrap {
+          flex: 1 1 0;
+          min-width: max-content;
+          display: flex;
+          justify-content: flex-end;
+          pointer-events: none;
+        }
         .toolbar {
-          position: absolute;
-          right: 18px;
           pointer-events: auto;
           display: flex;
           align-items: center;
@@ -358,33 +397,38 @@ const TOOLBAR_SCRIPT: &str = r#"
         :host([data-theme="light"]) .address input, :host([data-theme="light"]) button { color: #273142; }
         :host([data-theme="light"]) select { border-color: rgba(20, 28, 40, .14); color: #273142; background: #fff; }
       </style>
-      <div class="address">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M3 12h18M12 3c5 5 5 13 0 18-5-5-5-13 0-18Z" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
-        <input id="address" type="text" readonly aria-label="当前网页网址" spellcheck="false" />
-      </div>
-      <div class="toolbar" role="toolbar" aria-label="网页导航">
-        <button id="back" type="button" aria-label="返回" title="返回">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 5.5 8 12l6.5 6.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        </button>
-        <button id="forward" type="button" aria-label="前进" title="前进">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9.5 5.5 16 12l-6.5 6.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        </button>
-        <button id="refresh" type="button" aria-label="刷新" title="刷新">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 8.5A7.5 7.5 0 1 0 20 13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M19 4.5v4h-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        </button>
-        <select id="site" aria-label="选择站点" title="选择站点">
-          <option value="" disabled hidden>选择站点</option>
-          <option value="https://linux.do/">LinuxDo</option>
-          <option value="https://juejin.cn/">稀土掘金</option>
-          <option value="https://v2ex.com/">V2EX</option>
-          <option value="https://www.nodeseek.com/">NodeSeek</option>
-          <option value="https://segmentfault.com/">思否</option>
-        </select>
-        <select id="theme" aria-label="主题模式" title="主题模式">
-          <option value="system">跟随系统</option>
-          <option value="light">浅色模式</option>
-          <option value="dark">深色模式</option>
-        </select>
+      <div class="bar">
+        <div class="spacer" aria-hidden="true"></div>
+        <div class="address">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M3 12h18M12 3c5 5 5 13 0 18-5-5-5-13 0-18Z" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
+          <input id="address" type="text" readonly aria-label="当前网页网址" spellcheck="false" />
+        </div>
+        <div class="toolbar-wrap">
+          <div class="toolbar" role="toolbar" aria-label="网页导航">
+            <button id="back" type="button" aria-label="返回" title="返回">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 5.5 8 12l6.5 6.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+            <button id="forward" type="button" aria-label="前进" title="前进">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9.5 5.5 16 12l-6.5 6.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+            <button id="refresh" type="button" aria-label="刷新" title="刷新">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 8.5A7.5 7.5 0 1 0 20 13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M19 4.5v4h-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+            <select id="site" aria-label="选择站点" title="选择站点">
+              <option value="" disabled hidden>选择站点</option>
+              <option value="https://linux.do/">LinuxDo</option>
+              <option value="https://juejin.cn/">稀土掘金</option>
+              <option value="https://v2ex.com/">V2EX</option>
+              <option value="https://www.nodeseek.com/">NodeSeek</option>
+              <option value="https://segmentfault.com/">思否</option>
+            </select>
+            <select id="theme" aria-label="主题模式" title="主题模式">
+              <option value="system">跟随系统</option>
+              <option value="light">浅色模式</option>
+              <option value="dark">深色模式</option>
+            </select>
+          </div>
+        </div>
       </div>
     `;
 
@@ -405,7 +449,7 @@ const TOOLBAR_SCRIPT: &str = r#"
       if (href === reportedUrl) return;
       reportedUrl = href;
       if (window.__linuxdo_desktop_site_page) {
-        invoke('plugin:app|report_site_url', { url: href }).catch(() => {});
+        invoke('report_site_url', { url: href }).catch(() => {});
       }
     };
     const updateAddress = () => {
@@ -718,8 +762,13 @@ fn reveal_site_window(app: &AppHandle, target: Site, url: Option<Url>) -> tauri:
         }
     }
     if let Some(state) = app.try_state::<SharedState>() {
-        state.lock().unwrap().active = target;
+        let mut state = state.lock().unwrap();
+        if state.active != target {
+            state.active = target;
+            save_settings(app, &state);
+        }
     }
+    sync_site_menu(app, target);
     Ok(())
 }
 
@@ -931,15 +980,18 @@ fn resume_url(app: &AppHandle, site: Site) -> Option<Url> {
 }
 
 /// Toolbar-script command: record the page a site is on so the next launch
-/// (or first lazy open) reopens on that page.
+/// reopens on that page.
 #[tauri::command]
-fn report_site_url(app: AppHandle, url: String) -> Result<(), String> {
+fn report_site_url(app: AppHandle, window: WebviewWindow, url: String) -> Result<(), String> {
     let Ok(url) = Url::parse(&url) else {
         return Ok(());
     };
     let Some(site) = site_for_url(&url) else {
         return Ok(());
     };
+    if Site::from_label(window.label()) != Some(site) {
+        return Ok(());
+    }
     let Some(state) = app.try_state::<SharedState>() else {
         return Err("app state missing".into());
     };
@@ -1068,6 +1120,7 @@ fn sync_window_theme(window: &WebviewWindow, mode: ThemeMode, page_dark: bool) {
 
 fn apply_theme(app: &AppHandle, mode: ThemeMode) {
     app.set_theme(mode.tauri_theme());
+    sync_theme_menu(app, mode);
     let dark_pages = app
         .state::<SharedState>()
         .lock()
@@ -1082,7 +1135,7 @@ fn apply_theme(app: &AppHandle, mode: ThemeMode) {
     }
 }
 
-fn build_app_menu(app: &AppHandle) -> tauri::Result<()> {
+fn build_app_menu(app: &AppHandle, active: Site, theme_mode: ThemeMode) -> tauri::Result<()> {
     // On macOS the first submenu becomes the system app menu; its standard
     // items (services, hide, hide_others) only exist there.
     #[cfg(target_os = "macos")]
@@ -1141,9 +1194,30 @@ fn build_app_menu(app: &AppHandle) -> tauri::Result<()> {
         true,
         Some("CmdOrCtrl+Shift+B"),
     )?;
-    let theme_system = MenuItem::with_id(app, "theme-system", "跟随系统", true, None::<&str>)?;
-    let theme_light = MenuItem::with_id(app, "theme-light", "浅色模式", true, None::<&str>)?;
-    let theme_dark = MenuItem::with_id(app, "theme-dark", "深色模式", true, None::<&str>)?;
+    let theme_system = CheckMenuItem::with_id(
+        app,
+        "theme-system",
+        "跟随系统",
+        true,
+        theme_mode == ThemeMode::System,
+        None::<&str>,
+    )?;
+    let theme_light = CheckMenuItem::with_id(
+        app,
+        "theme-light",
+        "浅色模式",
+        true,
+        theme_mode == ThemeMode::Light,
+        None::<&str>,
+    )?;
+    let theme_dark = CheckMenuItem::with_id(
+        app,
+        "theme-dark",
+        "深色模式",
+        true,
+        theme_mode == ThemeMode::Dark,
+        None::<&str>,
+    )?;
     let theme_menu = SubmenuBuilder::new(app, "主题")
         .item(&theme_system)
         .item(&theme_light)
@@ -1166,17 +1240,19 @@ fn build_app_menu(app: &AppHandle) -> tauri::Result<()> {
 
     // One menu entry per site with Cmd+1..5 accelerators, mirroring the
     // toolbar dropdown for keyboard switching.
-    let site_menu = SubmenuBuilder::new(app, "站点");
-    let mut site_menu = site_menu;
+    let mut site_menu = SubmenuBuilder::new(app, "站点");
+    let mut site_items = Vec::with_capacity(Site::all().len());
     for (index, site) in Site::all().into_iter().enumerate() {
-        let item = MenuItem::with_id(
+        let item = CheckMenuItem::with_id(
             app,
             format!("site-{}", site.persist_key()),
             site.title(),
             true,
+            site == active,
             Some(format!("CmdOrCtrl+{}", index + 1)),
         )?;
         site_menu = site_menu.item(&item);
+        site_items.push((site, item));
     }
     let site_menu = site_menu.build()?;
 
@@ -1195,6 +1271,14 @@ fn build_app_menu(app: &AppHandle) -> tauri::Result<()> {
         .build()?;
 
     app.set_menu(menu)?;
+    app.manage(MenuState {
+        theme_items: [
+            (ThemeMode::System, theme_system),
+            (ThemeMode::Light, theme_light),
+            (ThemeMode::Dark, theme_dark),
+        ],
+        site_items,
+    });
     Ok(())
 }
 
@@ -1285,10 +1369,8 @@ pub fn run() {
             app.manage(Mutex::new(settings));
             apply_theme(app.handle(), theme_mode);
 
-            // Lazy windows: only the remembered (or default) site's window
-            // exists at launch, reopening the page that site was last left
-            // on. Other sites are created on first switch and then kept
-            // alive for the whole session.
+            // Create the remembered (or default) site's window first, reopening
+            // the page that site was last left on.
             let resume = resume_url(app.handle(), active)
                 .unwrap_or_else(|| active.home_url().parse().expect("valid site URL"));
             build_site_window(app.handle(), active, resume, None)?;
@@ -1308,7 +1390,7 @@ pub fn run() {
                 }
             }
 
-            build_app_menu(app.handle())?;
+            build_app_menu(app.handle(), active, theme_mode)?;
             if !show_toolbar {
                 apply_toolbar_visibility(app.handle(), false);
             }
@@ -1319,6 +1401,21 @@ pub fn run() {
             handle_menu_event(app, event.id().as_ref());
         })
         .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                // Keep preloaded windows alive on macOS (hide on close so Dock
+                // reopen and site switching stay instant); exit on other
+                // platforms so hidden preloaded windows don't linger.
+                api.prevent_close();
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = window.hide();
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    window.app_handle().exit(0);
+                }
+                return;
+            }
             if let WindowEvent::ThemeChanged(_) = event {
                 let app = window.app_handle();
                 if let (Some(webview), Some(site), Some(state)) = (
@@ -1353,14 +1450,15 @@ pub fn run() {
                 state.active = site;
                 save_settings(app, &state);
             }
+            drop(state);
+            sync_site_menu(app, site);
         })
         .build(tauri::generate_context!())
         .expect("error while running LinuxDo desktop application");
 
     app.run(|app, event| match event {
         // Clicking the dock icon with every window hidden reveals the
-        // remembered site again. (macOS only; other platforms exit when the
-        // last window closes, so there is nothing to reopen.)
+        // remembered site again. (macOS only; other platforms exit on close.)
         #[cfg(target_os = "macos")]
         RunEvent::Reopen { .. } => {
             let active = app
@@ -1370,10 +1468,11 @@ pub fn run() {
             if let Some(window) = app.get_webview_window(active.label()) {
                 let _ = window.show();
                 let _ = window.set_focus();
+            } else {
+                let _ = reveal_site_window(app, active, None);
             }
         }
-        // Closing the last remaining site window quits the app: "close
-        // window" keeps meaning "quit app" even with lazy per-site windows.
+        // Fallback exit if every site window is ever destroyed programmatically.
         RunEvent::WindowEvent {
             event: WindowEvent::Destroyed,
             ..
