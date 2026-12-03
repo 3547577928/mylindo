@@ -289,7 +289,46 @@ const TOOLBAR_SCRIPT: &str = r#"
     const shadow = host.attachShadow({ mode: 'closed' });
     shadow.innerHTML = `
       <style>
-        :host { all: initial; }
+        :host {
+          all: initial;
+          color-scheme: light;
+          --surface: #fff;
+          --glass-tint: rgba(255, 255, 255, .52);
+          --glass-border: rgba(53, 65, 85, .16);
+          --glass-highlight: rgba(255, 255, 255, .72);
+          --glass-shadow: rgba(20, 28, 40, .16);
+          --control-fill: rgba(255, 255, 255, .28);
+          --foreground: #273142;
+          --muted: #4e5b6e;
+          --hover-fill: rgba(40, 77, 120, .10);
+          --active-fill: rgba(40, 77, 120, .18);
+        }
+        :host([data-theme="dark"]) {
+          color-scheme: dark;
+          --surface: #1a1a1a;
+          --glass-tint: rgba(25, 26, 30, .56);
+          --glass-border: rgba(255, 255, 255, .19);
+          --glass-highlight: rgba(255, 255, 255, .14);
+          --glass-shadow: rgba(0, 0, 0, .36);
+          --control-fill: rgba(255, 255, 255, .07);
+          --foreground: #f0f2f6;
+          --muted: #c4ccd8;
+          --hover-fill: rgba(255, 255, 255, .11);
+          --active-fill: rgba(255, 255, 255, .19);
+        }
+        .address, .toolbar {
+          border: 1px solid var(--glass-border);
+          border-radius: 14px;
+          background: var(--surface);
+          box-shadow: inset 0 1px 0 var(--glass-highlight), 0 3px 12px var(--glass-shadow);
+        }
+        @supports ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
+          .address, .toolbar {
+            background: var(--glass-tint);
+            -webkit-backdrop-filter: blur(12px) saturate(145%);
+            backdrop-filter: blur(12px) saturate(145%);
+          }
+        }
         .bar {
           box-sizing: border-box;
           width: 100%;
@@ -313,11 +352,7 @@ const TOOLBAR_SCRIPT: &str = r#"
           align-items: center;
           gap: 10px;
           padding: 0 14px;
-          border: 1px solid rgba(20, 28, 40, .14);
-          border-radius: 12px;
-          background: #fff;
-          box-shadow: 0 4px 18px rgba(20, 28, 40, .12);
-          color: #657082;
+          color: var(--muted);
           pointer-events: auto;
         }
         .address:focus-within {
@@ -334,7 +369,7 @@ const TOOLBAR_SCRIPT: &str = r#"
           border: 0;
           outline: none;
           background: transparent;
-          color: #273142;
+          color: var(--foreground);
           text-align: center;
           text-overflow: ellipsis;
           font: 13px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
@@ -353,10 +388,6 @@ const TOOLBAR_SCRIPT: &str = r#"
           gap: 6px;
           width: max-content;
           padding: 5px;
-          border: 1px solid rgba(20, 28, 40, .14);
-          border-radius: 12px;
-          background: #fff;
-          box-shadow: 0 4px 18px rgba(20, 28, 40, .22);
           font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
         }
         button {
@@ -368,13 +399,13 @@ const TOOLBAR_SCRIPT: &str = r#"
           padding: 0;
           border: 0;
           border-radius: 8px;
-          color: #273142;
+          color: var(--foreground);
           background: transparent;
           cursor: pointer;
           font: 20px/1 -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
         }
-        button:hover { background: rgba(40, 77, 120, .10); }
-        button:active { background: rgba(40, 77, 120, .18); }
+        button:hover { background: var(--hover-fill); }
+        button:active { background: var(--active-fill); }
         button:focus-visible { outline: 2px solid #3274d9; outline-offset: 1px; }
         select {
           box-sizing: border-box;
@@ -382,32 +413,15 @@ const TOOLBAR_SCRIPT: &str = r#"
           height: 34px;
           margin: 0;
           padding: 0 8px;
-          border: 1px solid rgba(20, 28, 40, .14);
+          border: 1px solid var(--glass-border);
           border-radius: 8px;
-          color: #273142;
-          background: #fff;
+          color: var(--foreground);
+          background: var(--control-fill);
           cursor: pointer;
           font: 13px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
         }
         select:focus-visible { outline: 2px solid #3274d9; outline-offset: 1px; }
         svg { width: 20px; height: 20px; display: block; }
-        :host([data-theme="dark"]) .address, :host([data-theme="dark"]) .toolbar {
-          border-color: rgba(255, 255, 255, .16); color: #8b95a6;
-          background: #1a1a1a;
-          box-shadow: 0 4px 18px rgba(0, 0, 0, .55);
-        }
-        :host([data-theme="dark"]) { color-scheme: dark; }
-        :host([data-theme="dark"]) .address input, :host([data-theme="dark"]) button { color: #d7dce5; }
-        :host([data-theme="dark"]) select { border-color: rgba(255, 255, 255, .16); color: #d7dce5; background: #1a1a1a; }
-        :host([data-theme="dark"]) button:hover { background: rgba(120, 160, 220, .18); }
-        :host([data-theme="dark"]) button:active { background: rgba(120, 160, 220, .28); }
-        :host([data-theme="light"]) .address, :host([data-theme="light"]) .toolbar {
-          border-color: rgba(20, 28, 40, .14); color: #657082;
-          background: #fff;
-          box-shadow: 0 4px 18px rgba(20, 28, 40, .22);
-        }
-        :host([data-theme="light"]) .address input, :host([data-theme="light"]) button { color: #273142; }
-        :host([data-theme="light"]) select { border-color: rgba(20, 28, 40, .14); color: #273142; background: #fff; }
       </style>
       <div class="bar">
         <div class="spacer" aria-hidden="true"></div>
