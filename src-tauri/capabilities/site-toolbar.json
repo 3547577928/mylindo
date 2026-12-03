@@ -18,6 +18,7 @@
   },
   "windows": ["main", "juejin", "v2ex", "nodeseek", "segmentfault"],
   "permissions": [
+    "allow-navigate-history",
     "allow-set-theme-mode",
     "allow-report-page-theme",
     "allow-report-site-url"

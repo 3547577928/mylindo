@@ -4,8 +4,6 @@ use std::sync::{
 };
 
 #[cfg(target_os = "macos")]
-use std::ptr::NonNull;
-#[cfg(target_os = "macos")]
 use block2::RcBlock;
 #[cfg(target_os = "macos")]
 use objc2::MainThreadMarker;
@@ -17,6 +15,10 @@ use objc2_app_kit::{
 };
 #[cfg(target_os = "macos")]
 use objc2_foundation::{NSNotification, NSNotificationCenter, NSOperationQueue};
+#[cfg(target_os = "macos")]
+use objc2_web_kit::WKWebView;
+#[cfg(target_os = "macos")]
+use std::ptr::NonNull;
 use tauri::{
     menu::{AboutMetadata, CheckMenuItem, MenuBuilder, MenuItem, SubmenuBuilder},
     webview::{PageLoadEvent, WebviewWindowBuilder},
@@ -489,8 +491,17 @@ const TOOLBAR_SCRIPT: &str = r#"
       control.addEventListener('mousedown', stop);
       control.addEventListener('click', stop);
     }
-    back.addEventListener('click', () => window.history.back());
-    forward.addEventListener('click', () => window.history.forward());
+    const navigateHistory = (forward) => {
+      if (window.__linuxdo_desktop_site_page) {
+        invoke('navigate_history', { forward }).catch(console.error);
+      } else if (forward) {
+        window.history.forward();
+      } else {
+        window.history.back();
+      }
+    };
+    back.addEventListener('click', () => navigateHistory(false));
+    forward.addEventListener('click', () => navigateHistory(true));
     refresh.addEventListener('click', () => window.location.reload());
     site.addEventListener('change', (event) => {
       event.stopPropagation();
@@ -728,7 +739,7 @@ fn build_site_window(
                 let app = new_window_app.clone();
                 tauri::async_runtime::spawn(async move {
                     let ui_app = app.clone();
-                    let _ = app.run_on_main_thread(move || route_new_window(&ui_app, url));
+                    let _ = app.run_on_main_thread(move || route_new_window(&ui_app, site, url));
                 });
                 tauri::webview::NewWindowResponse::Deny
             }
@@ -927,10 +938,10 @@ fn deep_navigation_url(url: &Url) -> Option<Url> {
 }
 
 /// Decide where a `window.open` / `target=_blank` request goes. Links to
-/// supported sites stay in the app — same-site links navigate the active
+/// supported sites stay in the app — same-site links navigate the source
 /// window, cross-site links load in the other site's window — and everything
 /// else opens in the system browser.
-fn route_new_window(app: &AppHandle, url: Url) {
+fn route_new_window(app: &AppHandle, source: Site, url: Url) {
     let Some(target_site) = site_for_url(&url) else {
         // Ignore non-web schemes (about:blank, custom schemes) instead of
         // puzzling the user with an empty browser tab.
@@ -939,12 +950,8 @@ fn route_new_window(app: &AppHandle, url: Url) {
         }
         return;
     };
-    let active = app
-        .try_state::<SharedState>()
-        .map(|state| state.lock().unwrap().active)
-        .unwrap_or(Site::LinuxDo);
-    if target_site == active {
-        if let Some(window) = app.get_webview_window(active.label()) {
+    if target_site == source {
+        if let Some(window) = app.get_webview_window(source.label()) {
             if let Err(error) = window.navigate(url) {
                 eprintln!("Could not follow new-window link in-app: {error}");
             }
@@ -1084,6 +1091,38 @@ fn resume_url(app: &AppHandle, site: Site) -> Option<Url> {
     } else {
         None
     }
+}
+
+#[tauri::command]
+fn navigate_history(window: WebviewWindow, forward: bool) -> Result<(), String> {
+    step_history(&window, forward).map_err(|error| error.to_string())
+}
+
+fn step_history(window: &WebviewWindow, forward: bool) -> tauri::Result<()> {
+    #[cfg(target_os = "macos")]
+    return window.with_webview(move |webview| {
+        // Tauri supplies a live WKWebView on the main thread for this callback.
+        let webview = unsafe { &*webview.inner().cast::<WKWebView>() };
+        // Select the adjacent entry explicitly, including same-document routes.
+        unsafe {
+            let list = webview.backForwardList();
+            let item = if forward {
+                list.forwardItem()
+            } else {
+                list.backItem()
+            };
+            if let Some(item) = item {
+                webview.goToBackForwardListItem(&item);
+            }
+        }
+    });
+
+    #[cfg(not(target_os = "macos"))]
+    window.eval(if forward {
+        "window.history.forward();"
+    } else {
+        "window.history.back();"
+    })
 }
 
 /// Toolbar-script command: record the page a site is on so the next launch
@@ -1396,14 +1435,11 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
                 let _ = window.eval("window.location.reload();");
             }
         }
-        "back" => {
+        "back" | "forward" => {
             if let Some(window) = current_site_window(app) {
-                let _ = window.eval("window.history.back();");
-            }
-        }
-        "forward" => {
-            if let Some(window) = current_site_window(app) {
-                let _ = window.eval("window.history.forward();");
+                if let Err(error) = step_history(&window, id == "forward") {
+                    eprintln!("Could not navigate history: {error}");
+                }
             }
         }
         "focus-address" => {
@@ -1461,6 +1497,7 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
 pub fn run() {
     let app = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
+            navigate_history,
             report_site_url,
             set_theme_mode,
             report_page_theme
