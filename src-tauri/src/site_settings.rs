@@ -19,6 +19,7 @@ pub(super) struct CustomSite {
 #[serde(default)]
 pub(super) struct SiteSettings {
     pub custom: Vec<CustomSite>,
+    removed_built_in: BTreeSet<String>,
     pub preload: BTreeSet<String>,
     pub preload_enabled: bool,
     next_id: u64,
@@ -44,6 +45,7 @@ impl SiteSettings {
     pub fn all(&self) -> impl Iterator<Item = Site> + '_ {
         Site::all()
             .into_iter()
+            .filter(|&site| self.contains(site))
             .chain(self.custom.iter().map(|site| Site::Custom(site.id)))
     }
 
@@ -53,16 +55,21 @@ impl SiteSettings {
     }
 
     pub fn locate(&self, url: &Url) -> Option<Site> {
-        site_for_url(url).or_else(|| {
-            self.custom
-                .iter()
-                .find(|site| site.url.origin() == url.origin())
-                .map(|site| Site::Custom(site.id))
-        })
+        site_for_url(url)
+            .filter(|&site| self.contains(site))
+            .or_else(|| {
+                self.custom
+                    .iter()
+                    .find(|site| site.url.origin() == url.origin())
+                    .map(|site| Site::Custom(site.id))
+            })
     }
 
     pub fn contains(&self, site: Site) -> bool {
-        !matches!(site, Site::Custom(_)) || self.custom_site(site).is_some()
+        match site {
+            Site::Custom(_) => self.custom_site(site).is_some(),
+            _ => !self.removed_built_in.contains(&site.persist_key()),
+        }
     }
 
     pub fn home(&self, site: Site) -> Url {
@@ -102,17 +109,33 @@ impl SiteSettings {
             .custom
             .iter()
             .fold(settings.next_id, |last, site| last.max(site.id));
+        if settings.all().next().is_none() {
+            settings
+                .removed_built_in
+                .remove(&Site::LinuxDo.persist_key());
+        }
         settings
     }
 
     fn configure(
         &self,
         input: Vec<SiteInput>,
+        removed_built_in: BTreeSet<String>,
         preload: BTreeSet<String>,
         enabled: bool,
     ) -> Result<Self, String> {
         let mut updated = Self {
             next_id: self.next_id,
+            removed_built_in: self
+                .removed_built_in
+                .union(&removed_built_in)
+                .filter(|key| {
+                    Site::all()
+                        .into_iter()
+                        .any(|site| site.persist_key() == **key)
+                })
+                .cloned()
+                .collect(),
             preload_enabled: enabled,
             ..Self::default()
         };
@@ -146,12 +169,15 @@ impl SiteSettings {
             }
             updated.custom.push(CustomSite { id, title, url });
         }
-        updated.preload.extend(
-            Site::all()
-                .map(Site::persist_key)
-                .into_iter()
-                .filter(|key| preload.contains(key)),
-        );
+        if updated.all().next().is_none() {
+            return Err("请至少保留一个站点。".into());
+        }
+        for site in Site::all() {
+            let key = site.persist_key();
+            if updated.contains(site) && preload.contains(&key) {
+                updated.preload.insert(key);
+            }
+        }
         Ok(updated)
     }
 }
@@ -227,6 +253,7 @@ fn view(state: &AppState) -> SiteSettingsView<'_> {
         custom: &state.sites.custom,
         built_in: Site::all()
             .into_iter()
+            .filter(|&site| state.sites.contains(site))
             .map(|site| (site.persist_key(), site.title()))
             .collect(),
         preload: &state.sites.preload,
@@ -238,13 +265,20 @@ fn view(state: &AppState) -> SiteSettingsView<'_> {
 pub(super) async fn save_site_settings(
     app: AppHandle,
     custom: Vec<SiteInput>,
+    removed_built_in: BTreeSet<String>,
     preload: BTreeSet<String>,
     preload_enabled: bool,
 ) -> Result<serde_json::Value, String> {
     let ui = app.clone();
     let (send, receive) = tokio::sync::oneshot::channel();
     app.run_on_main_thread(move || {
-        let _ = send.send(apply_site_settings(ui, custom, preload, preload_enabled));
+        let _ = send.send(apply_site_settings(
+            ui,
+            custom,
+            removed_built_in,
+            preload,
+            preload_enabled,
+        ));
     })
     .map_err(|error| error.to_string())?;
     receive
@@ -255,6 +289,7 @@ pub(super) async fn save_site_settings(
 fn apply_site_settings(
     app: AppHandle,
     custom: Vec<SiteInput>,
+    removed_built_in: BTreeSet<String>,
     preload: BTreeSet<String>,
     preload_enabled: bool,
 ) -> Result<serde_json::Value, String> {
@@ -264,7 +299,9 @@ fn apply_site_settings(
     let shared = app.state::<SharedState>();
     let (updated, added, removed, active, mode) = {
         let mut state = shared.lock().unwrap();
-        let updated = state.sites.configure(custom, preload, preload_enabled)?;
+        let updated = state
+            .sites
+            .configure(custom, removed_built_in, preload, preload_enabled)?;
         let added: Vec<_> = updated
             .custom
             .iter()
@@ -284,18 +321,26 @@ fn apply_site_settings(
     for item in &added {
         allow_toolbar(&app, item).map_err(|error| error.to_string())?;
     }
-    let active = if removed.contains(&active) {
-        crate::reveal_site_window(&app, Site::LinuxDo, None).map_err(|error| error.to_string())?;
+    let next_active = if updated.contains(active) {
+        active
+    } else {
+        updated.all().next().expect("at least one site")
+    };
+    let previous = std::mem::replace(&mut shared.lock().unwrap().sites, updated);
+    if next_active != active {
+        if let Err(error) = crate::reveal_site_window(&app, next_active, None) {
+            let mut state = shared.lock().unwrap();
+            state.sites = previous;
+            state.active = active;
+            return Err(error.to_string());
+        }
         if let Some(window) = app.get_webview_window(LABEL) {
             let _ = window.set_focus();
         }
-        Site::LinuxDo
-    } else {
-        active
-    };
+    }
     {
         let mut state = shared.lock().unwrap();
-        state.sites = updated;
+        state.active = next_active;
         for site in &removed {
             state.site_urls.remove(site);
             state.scroll_positions.remove(site);
@@ -310,7 +355,7 @@ fn apply_site_settings(
             let _ = window.destroy();
         }
     }
-    crate::build_app_menu(&app, active, mode).map_err(|error| error.to_string())?;
+    crate::build_app_menu(&app, next_active, mode).map_err(|error| error.to_string())?;
     crate::refresh_site_options(&app);
     Ok(get_site_settings(app))
 }
@@ -405,10 +450,48 @@ mod tests {
     }
 
     #[test]
+    fn removed_built_in_stays_removed_and_startup_selects_a_remaining_site() {
+        let key = Site::LinuxDo.persist_key();
+        let sites = SiteSettings::default()
+            .configure(
+                Vec::new(),
+                BTreeSet::from([key.clone()]),
+                BTreeSet::from([key.clone()]),
+                true,
+            )
+            .unwrap();
+        let saved = serde_json::json!({ "sites": sites, "active": key });
+        let state = crate::settings::settings_from_json(&saved);
+        assert_eq!(state.active, Site::Juejin);
+        assert!(!state.sites.contains(Site::LinuxDo));
+        assert!(!state.sites.preload.contains(&key));
+        assert_eq!(
+            state.sites.locate(&"https://linux.do/".parse().unwrap()),
+            None
+        );
+        assert!(!state.sites.toolbar_options().contains("https://linux.do/"));
+
+        let updated = state
+            .sites
+            .configure(Vec::new(), BTreeSet::new(), BTreeSet::new(), false)
+            .unwrap();
+        assert!(!updated.contains(Site::LinuxDo));
+        assert!(updated
+            .configure(
+                Vec::new(),
+                Site::all().map(Site::persist_key).into(),
+                BTreeSet::new(),
+                false
+            )
+            .is_err());
+    }
+
+    #[test]
     fn persists_custom_origin_and_preload_choice_with_reading_position() {
         let sites = SiteSettings::default()
             .configure(
                 vec![input(None, "https://example.org/forum")],
+                BTreeSet::new(),
                 BTreeSet::new(),
                 true,
             )
@@ -442,11 +525,19 @@ mod tests {
             .configure(
                 vec![input(None, "https://one.example.org")],
                 BTreeSet::new(),
+                BTreeSet::new(),
                 false,
             )
             .unwrap();
         let id = initial.custom[0].id;
-        let edit = |url| initial.configure(vec![input(Some(id), url)], BTreeSet::new(), false);
+        let edit = |url| {
+            initial.configure(
+                vec![input(Some(id), url)],
+                BTreeSet::new(),
+                BTreeSet::new(),
+                false,
+            )
+        };
         assert_eq!(
             edit("https://one.example.org/forum").unwrap().custom[0].id,
             id
@@ -462,6 +553,7 @@ mod tests {
                     input(None, "https://example.org/a"),
                     input(None, "https://example.org/b")
                 ],
+                BTreeSet::new(),
                 BTreeSet::new(),
                 false
             )

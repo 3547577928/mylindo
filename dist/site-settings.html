@@ -5,35 +5,133 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>站点设置</title>
   <style>
-    :root { color-scheme: light dark; font: 15px/1.5 system-ui, sans-serif; }
-    body { max-width: 760px; margin: 0 auto; padding: 24px; color: CanvasText; background: Canvas; }
-    h1 { margin: 0 0 20px; font-size: 24px; }
-    h2 { font-size: 17px; margin: 0 0 10px; }
-    section { padding: 16px 0; border-block-start: 1px solid #8885; }
-    p { margin: 6px 0 14px; color: color-mix(in srgb, CanvasText 77%, Canvas); }
+    :root {
+      color-scheme: light dark;
+      font: 15px/1.5 system-ui, sans-serif;
+      --canvas: #e7eef6;
+      --glow-start: #c3d9f4;
+      --glow-end: #d9d2ee;
+      --surface: #f6f9fe;
+      --glass: rgba(255, 255, 255, .58);
+      --glass-border: rgba(66, 88, 120, .22);
+      --glass-highlight: rgba(255, 255, 255, .82);
+      --glass-shadow: rgba(40, 65, 104, .12);
+      --control: rgba(255, 255, 255, .46);
+      --hover: rgba(255, 255, 255, .75);
+      --foreground: #243148;
+      --muted: #495976;
+      --accent: #245aa6;
+      --focus: #265db5;
+      --remove: #9e2944;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --canvas: #151c2a;
+        --glow-start: #283f60;
+        --glow-end: #392f50;
+        --surface: #242e41;
+        --glass: rgba(30, 40, 59, .65);
+        --glass-border: rgba(192, 210, 246, .23);
+        --glass-highlight: rgba(255, 255, 255, .10);
+        --glass-shadow: rgba(0, 0, 0, .22);
+        --control: rgba(219, 232, 255, .08);
+        --hover: rgba(219, 232, 255, .16);
+        --foreground: #edf3ff;
+        --muted: #b9c7de;
+        --accent: #345f9e;
+        --focus: #a1c6ff;
+        --remove: #ff9fb1;
+      }
+    }
+    body {
+      box-sizing: border-box;
+      min-height: 100vh;
+      max-width: 820px;
+      margin: 0 auto;
+      padding: 22px 24px 16px;
+      color: var(--foreground);
+      background:
+        radial-gradient(ellipse at top left, var(--glow-start), transparent 55%),
+        radial-gradient(ellipse at bottom right, var(--glow-end), transparent 60%),
+        var(--canvas);
+      background-attachment: fixed;
+    }
+    h1 { margin: 0 0 16px; font-size: 24px; }
+    h2 { margin: 0 0 10px; font-size: 17px; }
+    fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+    section, footer {
+      padding: 14px 18px;
+      border: 1px solid var(--glass-border);
+      border-radius: 16px;
+      background: var(--surface);
+      box-shadow: inset 0 1px 0 var(--glass-highlight), 0 6px 20px var(--glass-shadow);
+    }
+    section + section, footer { margin-top: 12px; }
+    @supports ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
+      section, footer {
+        background: var(--glass);
+        -webkit-backdrop-filter: blur(16px) saturate(145%);
+        backdrop-filter: blur(16px) saturate(145%);
+      }
+    }
+    p { margin: 6px 0 0; color: var(--muted); }
     input, button { font: inherit; color: inherit; }
-    input:not([type=checkbox]), button { border: 1px solid #8888; border-radius: 6px; padding: 6px 10px; background: Canvas; }
+    input[type=checkbox] { accent-color: var(--accent); }
+    input:not([type=checkbox]), button {
+      padding: 6px 11px;
+      border: 1px solid var(--glass-border);
+      border-radius: 9px;
+      background: var(--control);
+      box-shadow: inset 0 1px 0 var(--glass-highlight);
+    }
     button { cursor: pointer; }
-    button[type=submit] { background: #265cae; border-color: #265cae; color: white; }
-    .checks { display: flex; flex-wrap: wrap; gap: 6px 16px; }
-    .row { display: grid; grid-template-columns: minmax(75px, 1fr) minmax(100px, 2fr) auto auto; align-items: end; gap: 8px; margin-bottom: 10px; }
+    button:hover { background: var(--hover); }
+    button:disabled { cursor: default; opacity: .65; }
+    :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+    button[type=submit] {
+      flex-shrink: 0;
+      background: linear-gradient(180deg, rgba(255, 255, 255, .13), transparent), var(--accent);
+      color: white;
+      text-shadow: 0 1px 3px #10284c;
+    }
+    button[type=submit]:hover { background: var(--accent); }
+    .remove { color: var(--remove); }
+    .built-in-row {
+      display: grid;
+      grid-template-columns: 1fr auto auto;
+      align-items: center;
+      gap: 12px;
+      padding: 6px 0;
+    }
+    .built-in-row + .built-in-row { border-top: 1px solid var(--glass-border); }
+    .row {
+      display: grid;
+      grid-template-columns: minmax(75px, 1fr) minmax(100px, 2fr) auto auto;
+      align-items: end;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
     .row label { display: grid; gap: 3px; }
     .row input { min-width: 0; }
-    .row .check { display: block; padding: 7px 0; white-space: nowrap; }
-    footer { margin-top: 10px; display: flex; align-items: center; gap: 12px; }
+    .check, .row .check { display: block; padding: 7px 0; white-space: nowrap; }
+    footer { position: sticky; bottom: 8px; display: flex; align-items: center; gap: 12px; }
     #status { margin: 0; }
+    #storage-warning { color: var(--remove); }
   </style>
   <script src="site-settings.js" defer></script>
 </head>
 <body>
   <h1>站点设置</h1>
   <form id="settings">
-    <fieldset id="fields" disabled style="border:0;padding:0;margin:0;min-width:0">
+    <fieldset id="fields" disabled>
       <section>
         <h2>预加载</h2>
         <label><input type="checkbox" id="enabled"> 启用预加载</label>
         <p>下次启动后，应用会在后台逐个打开勾选的站点，缩短首次切换的等待时间。预加载会占用额外内存并产生网络请求。</p>
-        <div id="built-in" class="checks"></div>
+      </section>
+      <section>
+        <h2>内置站点</h2>
+        <div id="built-in"></div>
       </section>
       <section>
         <h2>自定义站点</h2>

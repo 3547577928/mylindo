@@ -69,7 +69,7 @@ pub(super) fn settings_from_json(value: &serde_json::Value) -> AppState {
             .and_then(|v| v.as_str())
             .and_then(Site::from_persisted)
             .filter(|&site| sites.contains(site))
-            .unwrap_or(Site::LinuxDo),
+            .unwrap_or_else(|| sites.all().next().expect("at least one site")),
         show_toolbar: value
             .get("show_toolbar")
             .and_then(|v| v.as_bool())
