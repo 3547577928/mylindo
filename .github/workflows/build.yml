@@ -4,7 +4,6 @@ on:
   pull_request:
   push:
     branches: [main]
-    tags: ["v*"]
   workflow_dispatch:
 
 concurrency:
@@ -12,6 +11,53 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  version:
+    if: github.event_name != 'pull_request'
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.next.outputs.version }}
+      tag: ${{ steps.next.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: next
+        name: Reserve next release version
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
+          for attempt in {1..5}; do
+            git fetch origin --tags
+            tags=$(git tag --list 'v0.0.*' --sort=-version:refname)
+            next=1
+            while IFS= read -r tag; do
+              if [[ "$tag" =~ ^v0\.0\.([1-9][0-9]*)$ ]]; then
+                next=$((${BASH_REMATCH[1]} + 1))
+                break
+              fi
+            done <<< "$tags"
+
+            version="0.0.${next}"
+            tag="v${version}"
+            git tag -a "$tag" -m "Build ${GITHUB_RUN_ID}, attempt ${GITHUB_RUN_ATTEMPT}"
+            if git push origin "refs/tags/${tag}"; then
+              echo "version=${version}" >> "$GITHUB_OUTPUT"
+              echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+              echo "Building ${tag}"
+              exit 0
+            fi
+            # Another build can reserve the same number between fetch and push.
+            git tag -d "$tag"
+          done
+          echo 'Could not reserve a release version.' >&2
+          exit 1
+
   verify:
     strategy:
       fail-fast: false
@@ -42,7 +88,7 @@ jobs:
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
 
   build:
-    needs: verify
+    needs: version
     if: github.event_name != 'pull_request'
     permissions:
       contents: write
@@ -88,13 +134,26 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      - name: Set release version
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          node --input-type=module -e '
+            import { readFileSync, writeFileSync } from "node:fs";
+            const path = "src-tauri/tauri.conf.json";
+            const config = JSON.parse(readFileSync(path, "utf8"));
+            config.version = process.env.RELEASE_VERSION;
+            writeFileSync(path, JSON.stringify(config, null, 2) + "\n");
+          '
+
       - name: Build the app
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tagName: ${{ github.ref_type == 'branch' && format('{0}-release', github.ref_name) || github.ref_name }}
-          releaseName: "LinuxDo Desktop ${{ github.ref_name }}"
+          tagName: ${{ needs.version.outputs.tag }}
+          releaseName: "LinuxDo Desktop ${{ needs.version.outputs.tag }}"
           releaseBody: "See the assets to download and install."
           releaseDraft: true
           prerelease: false
