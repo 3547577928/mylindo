@@ -1,6 +1,6 @@
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Mutex,
+    Arc, Mutex,
 };
 
 #[cfg(target_os = "macos")]
@@ -28,6 +28,9 @@ use tauri::{
 };
 
 mod reading_list;
+mod settings_writer;
+
+use settings_writer::SettingsWriter;
 
 // Windows are created on first use and kept alive for the session.
 const LINUXDO_URL: &str = "https://linux.do/";
@@ -184,7 +187,7 @@ struct AppState {
     settings_dirty: bool,
 }
 
-type SharedState = Mutex<AppState>;
+type SharedState = Arc<Mutex<AppState>>;
 
 /// Menu check items kept synchronized with `AppState.active` and `AppState.theme_mode`.
 struct MenuState {
@@ -409,7 +412,21 @@ fn build_site_window(
 }
 
 static FIRST_LOAD_FINISHED: AtomicBool = AtomicBool::new(false);
+static FIRST_TOOLBAR_READY: AtomicBool = AtomicBool::new(false);
 static STARTUP_TIMING: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+fn log_site_window_count(app: &AppHandle) {
+    if let Some(startup) = STARTUP_TIMING.get() {
+        let count = Site::all()
+            .into_iter()
+            .filter(|site| app.get_webview_window(site.label()).is_some())
+            .count();
+        eprintln!(
+            "Site WebViews: {count} at {} ms",
+            startup.elapsed().as_millis()
+        );
+    }
+}
 
 fn ensure_window_opaque(window: &WebviewWindow) {
     #[cfg(target_os = "macos")]
@@ -519,6 +536,7 @@ fn reveal_site_window(app: &AppHandle, target: Site, url: Option<Url>) -> tauri:
         let origin = visible_window_origin(app);
         let incoming = build_site_window(app, target, resume, origin, restore_reading)?;
         show_site_window(&incoming)?;
+        log_site_window_count(app);
     }
     for site in Site::all() {
         if site != target {
@@ -757,16 +775,10 @@ fn settings_from_json(value: &serde_json::Value) -> AppState {
 }
 
 fn save_settings(app: &AppHandle, state: &mut AppState) -> Result<(), String> {
-    let result = write_settings(app, state);
-    state.settings_dirty = result.is_err();
-    if let Err(error) = &result {
-        eprintln!("Could not save settings: {error}");
-    }
-    result
+    app.state::<SettingsWriter>().schedule(state)
 }
 
-fn write_settings(app: &AppHandle, state: &AppState) -> Result<(), String> {
-    let path = settings_path(app).ok_or("Settings path unavailable")?;
+fn settings_json(state: &AppState) -> String {
     let site_urls: serde_json::Map<String, serde_json::Value> = state
         .site_urls
         .iter()
@@ -777,7 +789,7 @@ fn write_settings(app: &AppHandle, state: &AppState) -> Result<(), String> {
             )
         })
         .collect();
-    let text = serde_json::json!({
+    serde_json::json!({
         "active": state.active.persist_key(),
         "show_toolbar": state.show_toolbar,
         "compact_toolbar": state.compact_toolbar,
@@ -787,8 +799,7 @@ fn write_settings(app: &AppHandle, state: &AppState) -> Result<(), String> {
             .map(|(site, y)| (site.persist_key(), *y))
             .collect::<std::collections::BTreeMap<_, _>>(),
     })
-    .to_string();
-    write_app_data(&path, text).map_err(|error| error.to_string())
+    .to_string()
 }
 
 fn write_app_data(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
@@ -861,6 +872,14 @@ fn report_site_url(
     };
     if Site::from_label(window.label()) != Some(site) {
         return Ok(());
+    }
+    if let Some(startup) = STARTUP_TIMING.get() {
+        if !FIRST_TOOLBAR_READY.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "First site toolbar ready in {} ms",
+                startup.elapsed().as_millis()
+            );
+        }
     }
     let Some(state) = app.try_state::<SharedState>() else {
         return Err("app state missing".into());
@@ -1320,7 +1339,12 @@ pub fn run() {
             let active = settings.active;
 
             // The page-load handler needs preferences as soon as it runs.
-            app.manage(Mutex::new(settings));
+            let settings = Arc::new(Mutex::new(settings));
+            app.manage(SettingsWriter::start(
+                settings_path(app.handle()),
+                settings.clone(),
+            )?);
+            app.manage(settings);
             app.manage(reading_list::load(app.handle()));
             apply_theme(app.handle(), theme_mode);
 
@@ -1336,10 +1360,11 @@ pub fn run() {
             }
             if let Some(startup) = STARTUP_TIMING.get() {
                 eprintln!(
-                    "Initial window shown with {} WebViews in {} ms",
-                    app.webview_windows().len(),
-                    startup.elapsed().as_millis()
+                    "Initial window shown in {} ms (app PID {})",
+                    startup.elapsed().as_millis(),
+                    std::process::id()
                 );
+                log_site_window_count(app.handle());
             }
 
             if !show_toolbar {
@@ -1415,6 +1440,10 @@ pub fn run() {
         .expect("error while running LinuxDo desktop application");
 
     app.run(|app, event| match event {
+        RunEvent::Exit => {
+            app.state::<SettingsWriter>()
+                .flush(&app.state::<SharedState>());
+        }
         // Clicking the dock icon with every window hidden (or minimized)
         // reveals the remembered site again.
         #[cfg(target_os = "macos")]
