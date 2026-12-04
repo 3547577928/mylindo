@@ -1,6 +1,7 @@
 name: Build
 
 on:
+  pull_request:
   push:
     branches: [main]
     tags: ["v*"]
@@ -11,7 +12,33 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.platform }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm test
+      - run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
+      - run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+
   build:
+    needs: verify
+    if: startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
     strategy:
@@ -56,15 +83,12 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      # vue-cli/vite projects would build here; this app has no frontend
-      # build step (dist/index.html is a placeholder, pages load remotely).
-
       - name: Build the app
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tagName: ${{ github.ref_name }}-release
+          tagName: ${{ github.ref_name }}
           releaseName: "LinuxDo Desktop ${{ github.ref_name }}"
           releaseBody: "See the assets to download and install."
           releaseDraft: true

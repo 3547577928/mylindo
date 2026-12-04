@@ -4,6 +4,7 @@ const status = document.getElementById('status');
 const list = document.getElementById('entries');
 const invoke = (command, args) => window.__TAURI_INTERNALS__.invoke(command, args);
 let entries = [];
+let loadFailed = false;
 
 function button(label, action, className = '') {
   const control = document.createElement('button');
@@ -24,6 +25,7 @@ function button(label, action, className = '') {
 }
 
 function render() {
+  if (loadFailed) return;
   const query = search.value.trim().toLocaleLowerCase();
   const visible = entries.filter(({ title, read }) =>
     title.toLocaleLowerCase().includes(query) &&
@@ -50,9 +52,12 @@ function render() {
 async function load() {
   try {
     entries = await invoke('list_entries');
+    loadFailed = false;
     render();
   } catch {
-    status.textContent = '加载稍后读失败，请重新打开窗口。';
+    loadFailed = true;
+    list.replaceChildren();
+    status.textContent = '无法读取稍后读。请检查应用数据目录中的 reading-list.json，然后重启应用。';
   }
 }
 

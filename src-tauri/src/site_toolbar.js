@@ -1,0 +1,474 @@
+(() => {
+  if (window.top !== window) return;
+  if (window.__linuxdo_desktop_refresh_toolbar) {
+    window.__linuxdo_desktop_refresh_toolbar();
+    return;
+  }
+  const systemTheme = window.matchMedia('(prefers-color-scheme: dark)');
+  const invoke = (command, args) =>
+    window.__TAURI_INTERNALS__.invoke(command, args);
+  window.__linuxdo_desktop_restore_scroll = (url, y) => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    for (const event of ['wheel', 'touchstart', 'pointerdown', 'keydown', 'pagehide']) {
+      window.addEventListener(event, () => controller.abort(), { once: true, passive: true, signal });
+    }
+    const deadline = performance.now() + 2500;
+    const restore = () => {
+      if (signal.aborted) return;
+      if (location.href !== url) {
+        controller.abort();
+        return;
+      }
+      const root = document.scrollingElement;
+      if (root && (root.scrollHeight - root.clientHeight >= y || performance.now() >= deadline)) {
+        window.scrollTo({ top: y, behavior: 'instant' });
+        controller.abort();
+      } else if (performance.now() < deadline) {
+        requestAnimationFrame(restore);
+      } else {
+        controller.abort();
+      }
+    };
+    requestAnimationFrame(restore);
+  };
+  let host;
+  let theme;
+  let pageDark = false;
+  let reportedPageDark;
+  let themeFrame;
+  const applyTheme = () => {
+    const mode = window.__linuxdo_desktop_theme || 'system';
+    const dark = mode === 'dark' || (mode === 'system' &&
+      (pageDark || (window.__linuxdo_desktop_system_dark ?? systemTheme.matches)));
+    if (host && host.dataset.theme !== (dark ? 'dark' : 'light')) {
+      host.dataset.theme = dark ? 'dark' : 'light';
+    }
+    if (theme && theme.value !== mode) theme.value = mode;
+    document.documentElement?.toggleAttribute('data-linuxdo-desktop-dark', dark);
+    if (host) {
+      host.toggleAttribute('data-compact', window.__linuxdo_desktop_toolbar_compact);
+      host.style.setProperty('display',
+        window.__linuxdo_desktop_toolbar_hidden ? 'none' : 'block', 'important');
+    }
+  };
+  // Sites can change their own palette without changing the OS preference.
+  const isDarkColor = (color) => {
+    const match = color.match(/^rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)$/);
+    if (!match || (match[4] !== undefined && Number(match[4]) < 0.5)) return null;
+    return .2126 * match[1] + .7152 * match[2] + .0722 * match[3] < 128;
+  };
+  const queuePageTheme = () => {
+    if (!window.__linuxdo_desktop_site_page || themeFrame !== undefined) return;
+    themeFrame = requestAnimationFrame(() => {
+      themeFrame = undefined;
+      const body = document.body;
+      const root = document.documentElement;
+      if (!root || !body) return;
+      pageDark = isDarkColor(getComputedStyle(body).backgroundColor) ??
+        isDarkColor(getComputedStyle(root).backgroundColor) ?? false;
+      applyTheme();
+      if (pageDark === reportedPageDark) return;
+      reportedPageDark = pageDark;
+      invoke('report_page_theme', { dark: pageDark }).catch(() => {});
+    });
+  };
+  const chromeStyles = document.createElement('style');
+  chromeStyles.textContent = `
+    :root[data-linuxdo-desktop-dark]::-webkit-scrollbar { background: #1a1a1a; }
+    :root[data-linuxdo-desktop-dark]::-webkit-scrollbar-thumb {
+      background: #575757;
+      border: 3px solid #1a1a1a;
+      border-radius: 8px;
+    }
+    :root[data-linuxdo-desktop-dark]::-webkit-scrollbar-corner { background: #1a1a1a; }
+  `;
+  const mount = () => {
+    const root = document.documentElement;
+    if (!root || host?.parentNode === root) return;
+    if (host) {
+      root.append(chromeStyles, host);
+      return;
+    }
+
+    host = document.createElement('div');
+    host.id = '__linuxdo_desktop_toolbar';
+    // Anchored to the bottom so the sites' own top navigation bars stay
+    // visible and clickable; both child pills position within this host.
+    host.style.cssText = 'position:fixed !important;bottom:16px !important;left:0 !important;right:0 !important;height:46px !important;z-index:2147483647 !important;pointer-events:none !important;visibility:visible !important;opacity:1 !important;';
+    if (window.__linuxdo_desktop_toolbar_hidden) {
+      host.style.setProperty('display', 'none', 'important');
+    } else {
+      host.style.setProperty('display', 'block', 'important');
+    }
+    host.tabIndex = -1;
+    const shadow = host.attachShadow({ mode: 'closed' });
+    shadow.innerHTML = `
+      <style>
+        :host {
+          all: initial;
+          color-scheme: light;
+          --surface: #fff;
+          --glass-tint: rgba(255, 255, 255, .52);
+          --glass-border: rgba(53, 65, 85, .16);
+          --glass-highlight: rgba(255, 255, 255, .72);
+          --glass-shadow: rgba(20, 28, 40, .16);
+          --control-fill: rgba(255, 255, 255, .28);
+          --foreground: #273142;
+          --muted: #4e5b6e;
+          --hover-fill: rgba(40, 77, 120, .10);
+          --active-fill: rgba(40, 77, 120, .18);
+        }
+        :host([data-theme="dark"]) {
+          color-scheme: dark;
+          --surface: #1a1a1a;
+          --glass-tint: rgba(25, 26, 30, .56);
+          --glass-border: rgba(255, 255, 255, .19);
+          --glass-highlight: rgba(255, 255, 255, .14);
+          --glass-shadow: rgba(0, 0, 0, .36);
+          --control-fill: rgba(255, 255, 255, .07);
+          --foreground: #f0f2f6;
+          --muted: #c4ccd8;
+          --hover-fill: rgba(255, 255, 255, .11);
+          --active-fill: rgba(255, 255, 255, .19);
+        }
+        .address, .toolbar {
+          border: 1px solid var(--glass-border);
+          border-radius: 14px;
+          background: var(--surface);
+          box-shadow: inset 0 1px 0 var(--glass-highlight), 0 3px 12px var(--glass-shadow);
+        }
+        @supports ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
+          .address, .toolbar {
+            background: var(--glass-tint);
+            -webkit-backdrop-filter: blur(12px) saturate(145%);
+            backdrop-filter: blur(12px) saturate(145%);
+          }
+        }
+        .bar {
+          box-sizing: border-box;
+          width: 100%;
+          height: 46px;
+          padding: 0 18px;
+          display: flex;
+          align-items: center;
+          gap: 12px;
+          pointer-events: none;
+        }
+        .spacer {
+          flex: 1 1 0;
+          min-width: 0;
+        }
+        .address {
+          box-sizing: border-box;
+          flex: 0 1 480px;
+          min-width: 140px;
+          height: 46px;
+          display: flex;
+          align-items: center;
+          gap: 10px;
+          padding: 0 14px;
+          color: var(--muted);
+          pointer-events: auto;
+        }
+        .address:focus-within {
+          outline: 2px solid #3274d9;
+          outline-offset: 1px;
+        }
+        :host([data-compact]:not([data-address-open])) .address {
+          display: none;
+        }
+        :host([data-compact][data-address-open]) .address {
+          position: absolute;
+          top: -54px;
+          left: 50%;
+          transform: translateX(-50%);
+          width: min(480px, calc(100% - 36px));
+        }
+        .address svg { flex: 0 0 16px; width: 16px; height: 16px; }
+        .address input {
+          box-sizing: border-box;
+          width: 100%;
+          min-width: 0;
+          margin: 0;
+          padding: 0;
+          border: 0;
+          outline: none;
+          background: transparent;
+          color: var(--foreground);
+          text-align: center;
+          text-overflow: ellipsis;
+          font: 13px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+        }
+        .toolbar-wrap {
+          flex: 1 1 0;
+          min-width: max-content;
+          display: flex;
+          justify-content: flex-end;
+          pointer-events: none;
+        }
+        .toolbar {
+          pointer-events: auto;
+          display: flex;
+          align-items: center;
+          gap: 6px;
+          width: max-content;
+          padding: 5px;
+          font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+        }
+        button {
+          flex: 0 0 34px;
+          width: 34px;
+          height: 34px;
+          display: grid;
+          place-items: center;
+          padding: 0;
+          border: 0;
+          border-radius: 8px;
+          color: var(--foreground);
+          background: transparent;
+          cursor: pointer;
+          font: 20px/1 -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+        }
+        button:hover { background: var(--hover-fill); }
+        button:active { background: var(--active-fill); }
+        button:focus-visible { outline: 2px solid #3274d9; outline-offset: 1px; }
+        select {
+          box-sizing: border-box;
+          width: 114px;
+          height: 34px;
+          margin: 0;
+          padding: 0 8px;
+          border: 1px solid var(--glass-border);
+          border-radius: 8px;
+          color: var(--foreground);
+          background: var(--control-fill);
+          cursor: pointer;
+          font: 13px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+        }
+        select:focus-visible { outline: 2px solid #3274d9; outline-offset: 1px; }
+        svg { width: 20px; height: 20px; display: block; }
+      </style>
+      <div class="bar">
+        <div class="spacer" aria-hidden="true"></div>
+        <div class="address">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M3 12h18M12 3c5 5 5 13 0 18-5-5-5-13 0-18Z" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
+          <input id="address" type="text" readonly aria-label="当前网页网址" spellcheck="false" />
+        </div>
+        <div class="toolbar-wrap">
+          <div class="toolbar" role="toolbar" aria-label="网页导航">
+            <button id="back" type="button" aria-label="返回" title="返回">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 5.5 8 12l6.5 6.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+            <button id="forward" type="button" aria-label="前进" title="前进">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9.5 5.5 16 12l-6.5 6.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+            <button id="refresh" type="button" aria-label="刷新" title="刷新">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 8.5A7.5 7.5 0 1 0 20 13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M19 4.5v4h-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+            <select id="site" aria-label="选择站点" title="选择站点">
+              <option value="" disabled hidden>选择站点</option>
+              <option value="https://linux.do/">LinuxDo</option>
+              <option value="https://juejin.cn/">稀土掘金</option>
+              <option value="https://v2ex.com/">V2EX</option>
+              <option value="https://www.nodeseek.com/">NodeSeek</option>
+              <option value="https://segmentfault.com/">思否</option>
+            </select>
+            <select id="theme" aria-label="主题模式" title="主题模式">
+              <option value="system">跟随系统</option>
+              <option value="light">浅色模式</option>
+              <option value="dark">深色模式</option>
+            </select>
+          </div>
+        </div>
+      </div>
+    `;
+
+    const stop = (event) => event.stopPropagation();
+    const back = shadow.getElementById('back');
+    const forward = shadow.getElementById('forward');
+    const refresh = shadow.getElementById('refresh');
+    const site = shadow.getElementById('site');
+    theme = shadow.getElementById('theme');
+    theme.hidden = !window.__linuxdo_desktop_site_page;
+    const address = shadow.getElementById('address');
+    let selectedSite = '';
+    let observedUrl = '';
+    let acknowledgedUrl = '';
+    let scrollTimer;
+    let pendingScroll;
+    let failedSnapshot;
+    let readingState = Promise.resolve();
+    const reportReadingState = (snapshot, restored = false) => {
+      readingState = readingState.then(async () => {
+        const { url, scrollY } = snapshot;
+        if (restored) acknowledgedUrl = '';
+        if (acknowledgedUrl !== url) {
+          if (location.href !== url) return;
+          await invoke('report_site_url', { url });
+          acknowledgedUrl = url;
+        }
+        if (scrollY !== undefined) await invoke('report_site_url', snapshot);
+        failedSnapshot = undefined;
+      }).catch((error) => {
+        failedSnapshot = snapshot;
+        console.warn('Could not save reading position:', error);
+      });
+    };
+    const retryReadingState = () => {
+      if (failedSnapshot?.url === location.href) reportReadingState(failedSnapshot);
+    };
+    const reportUrl = (restored) => {
+      const href = window.location.href;
+      // A cached document retains its last reported URL even after another
+      // document has become the site's saved page.
+      if (!restored && href === observedUrl) return;
+      reportScroll();
+      observedUrl = href;
+      if (window.__linuxdo_desktop_site_page) {
+        reportReadingState({ url: href }, restored);
+      }
+    };
+    const reportScroll = () => {
+      clearTimeout(scrollTimer);
+      scrollTimer = undefined;
+      if (!pendingScroll) return;
+      reportReadingState(pendingScroll);
+      pendingScroll = undefined;
+    };
+    const queueScrollReport = () => {
+      if (!window.__linuxdo_desktop_site_page || location.href !== observedUrl) return;
+      pendingScroll = { url: observedUrl, scrollY: Math.max(0, Math.round(window.scrollY)) };
+      if (scrollTimer === undefined) scrollTimer = setTimeout(reportScroll, 400);
+    };
+    window.addEventListener('scroll', queueScrollReport, { passive: true });
+    window.addEventListener('pagehide', () => {
+      if (scrollTimer !== undefined) reportScroll();
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden && scrollTimer !== undefined) reportScroll();
+      if (!document.hidden) retryReadingState();
+    });
+    window.addEventListener('focus', retryReadingState);
+    const updateAddress = (event) => {
+      address.value = window.location.href;
+      address.title = window.location.href;
+      selectedSite = window.__linuxdo_desktop_site_page ? window.__linuxdo_desktop_site : '';
+      site.value = selectedSite;
+      const restored = event?.type === 'pageshow' && event.persisted;
+      reportUrl(restored);
+      // WebKit can restore the scroll offset without firing a scroll event.
+      if (restored) requestAnimationFrame(queueScrollReport);
+      queuePageTheme();
+    };
+    updateAddress();
+    // SPA routes do not reload the document. Update on history changes rather
+    // than polling, and retain the original return values and receiver.
+    for (const method of ['pushState', 'replaceState']) {
+      const original = window.history[method];
+      window.history[method] = function (...args) {
+        const result = original.apply(this, args);
+        updateAddress();
+        return result;
+      };
+    }
+    for (const event of ['popstate', 'hashchange', 'pageshow']) {
+      window.addEventListener(event, updateAddress);
+    }
+    address.addEventListener('focus', () => address.select());
+    address.addEventListener('blur', () => host.removeAttribute('data-address-open'));
+    address.addEventListener('keydown', (event) => {
+      event.stopPropagation();
+      if (event.key === 'Escape') address.blur();
+    });
+    for (const control of [back, forward, refresh, site, theme, address]) {
+      control.addEventListener('mousedown', stop);
+      control.addEventListener('click', stop);
+    }
+    const navigateHistory = (forward) => {
+      if (window.__linuxdo_desktop_site_page) {
+        invoke('navigate_history', { forward }).catch(console.error);
+      } else if (forward) {
+        window.history.forward();
+      } else {
+        window.history.back();
+      }
+    };
+    back.addEventListener('click', () => navigateHistory(false));
+    forward.addEventListener('click', () => navigateHistory(true));
+    refresh.addEventListener('click', () => window.location.reload());
+    site.addEventListener('change', (event) => {
+      event.stopPropagation();
+      const target = site.value;
+      // Rust cancels cross-site navigations and reveals another window. This
+      // document is kept alive, so restore the selection immediately.
+      site.value = selectedSite;
+      if (target !== selectedSite) window.location.assign(target);
+    });
+    theme.addEventListener('change', async (event) => {
+      event.stopPropagation();
+      const previous = window.__linuxdo_desktop_theme || 'system';
+      const next = theme.value;
+      if (next === previous) return;
+      theme.disabled = true;
+      try {
+        await invoke('set_theme_mode', { mode: next });
+      } catch (_) {
+        theme.value = previous;
+        window.alert('主题切换失败，请通过“显示 → 主题”重试。');
+      } finally {
+        theme.disabled = false;
+      }
+    });
+    // Focusing the host focuses the address input inside the closed shadow
+    // root; the input's focus handler selects the URL for copying.
+    host.addEventListener('focus', () => {
+      host.setAttribute('data-address-open', '');
+      address.focus();
+    });
+    root.append(chromeStyles, host);
+    applyTheme();
+  };
+
+  // Theme changes affect the document roots or stylesheets, and the toolbar
+  // itself is attached directly to <html>. Ignore mutations in the feed.
+  const observer = new MutationObserver((changes) => {
+    if (changes.some(({ target, type }) => type === 'childList' &&
+        (target === document || target === document.documentElement))) {
+      refresh();
+    } else {
+      queuePageTheme();
+    }
+  });
+  const refresh = () => {
+    mount();
+    applyTheme();
+    observer.disconnect();
+    observer.observe(document, { childList: true });
+    const attributes = { attributes: true, attributeFilter: ['class', 'style', 'data-theme', 'data-color-scheme'] };
+    if (document.documentElement) {
+      observer.observe(document.documentElement, { ...attributes, childList: true });
+    }
+    if (document.body) observer.observe(document.body, attributes);
+    if (document.head) {
+      observer.observe(document.head, { childList: true, subtree: true, attributes: true, characterData: true,
+        attributeFilter: ['href', 'media', 'disabled'] });
+    }
+    queuePageTheme();
+  };
+  window.__linuxdo_desktop_refresh_toolbar = refresh;
+  window.addEventListener('desktop-theme-changed', applyTheme);
+  systemTheme.addEventListener('change', () => {
+    applyTheme();
+    queuePageTheme();
+  });
+  document.addEventListener('load', (event) => {
+    if (event.target.rel === 'stylesheet') queuePageTheme();
+  }, true);
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', refresh, { once: true });
+  } else {
+    refresh();
+  }
+})();

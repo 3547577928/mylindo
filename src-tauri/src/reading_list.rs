@@ -21,7 +21,7 @@ pub(crate) struct DisplayEntry {
     site: &'static str,
 }
 
-pub(crate) struct ReadingList(Mutex<Vec<Entry>>);
+pub(crate) struct ReadingList(Mutex<Result<Vec<Entry>, String>>);
 
 fn path(app: &AppHandle) -> Result<PathBuf, String> {
     app.path()
@@ -31,23 +31,30 @@ fn path(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 pub(crate) fn load(app: &AppHandle) -> ReadingList {
-    let entries = path(app)
-        .ok()
-        .and_then(|path| std::fs::read(path).ok())
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
+    let entries = path(app).and_then(|path| decode_entries(std::fs::read(path)));
+    if let Err(error) = &entries {
+        eprintln!("Could not load reading list: {error}");
+    }
     ReadingList(Mutex::new(entries))
+}
+
+fn decode_entries(bytes: std::io::Result<Vec<u8>>) -> Result<Vec<Entry>, String> {
+    match bytes {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 fn edit(app: &AppHandle, change: impl FnOnce(&mut Vec<Entry>)) -> Result<(), String> {
     let state = app.state::<ReadingList>();
     let mut entries = state.0.lock().unwrap();
-    let mut updated = entries.clone();
+    let mut updated = entries.as_ref().map_err(Clone::clone)?.clone();
     change(&mut updated);
     let path = path(app)?;
     let bytes = serde_json::to_vec_pretty(&updated).map_err(|error| error.to_string())?;
     crate::write_app_data(&path, bytes).map_err(|error| error.to_string())?;
-    *entries = updated;
+    *entries = Ok(updated);
     Ok(())
 }
 
@@ -138,11 +145,13 @@ pub(crate) fn show(app: &AppHandle) -> tauri::Result<()> {
 }
 
 #[tauri::command]
-pub(crate) fn list_entries(state: tauri::State<'_, ReadingList>) -> Vec<DisplayEntry> {
-    state
-        .0
-        .lock()
-        .unwrap()
+pub(crate) fn list_entries(
+    state: tauri::State<'_, ReadingList>,
+) -> Result<Vec<DisplayEntry>, String> {
+    let entries = state.0.lock().unwrap();
+    Ok(entries
+        .as_ref()
+        .map_err(Clone::clone)?
         .iter()
         .filter_map(|entry| {
             let url = Url::parse(&entry.url).ok()?;
@@ -151,7 +160,7 @@ pub(crate) fn list_entries(state: tauri::State<'_, ReadingList>) -> Vec<DisplayE
                 site: site_for_url(&url)?.title(),
             })
         })
-        .collect()
+        .collect())
 }
 
 #[tauri::command]
@@ -174,6 +183,8 @@ pub(crate) async fn open_entry(app: AppHandle, url: String) -> Result<(), String
         .0
         .lock()
         .unwrap()
+        .as_ref()
+        .map_err(Clone::clone)?
         .iter()
         .any(|entry| entry.url == url)
     {
@@ -195,4 +206,20 @@ pub(crate) async fn open_entry(app: AppHandle, url: String) -> Result<(), String
     })
     .map_err(|error| error.to_string())?;
     receive.recv().await.ok_or("窗口未响应")?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::ErrorKind;
+
+    #[test]
+    fn reading_list_only_defaults_to_empty_for_a_missing_file() {
+        assert!(decode_entries(Err(ErrorKind::NotFound.into()))
+            .unwrap()
+            .is_empty());
+        assert!(decode_entries(Err(ErrorKind::PermissionDenied.into())).is_err());
+        assert!(decode_entries(Ok(b"[".to_vec())).is_err());
+        assert!(decode_entries(Ok(b"[]".to_vec())).unwrap().is_empty());
+    }
 }

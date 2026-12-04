@@ -55,7 +55,7 @@ and App menu items. `Cmd +/-/0` (and Ctrl+mouse wheel) zoom the page.
 
 - macOS 11+
 - Xcode Command Line Tools (`xcode-select --install`)
-- Rust (`rustup` recommended)
+- Rust 1.90+ (`rustup` recommended)
 - Node.js 18+
 
 ## Run in development
@@ -74,9 +74,9 @@ npm run build:dmg
 
 Artifacts are under `src-tauri/target/release/bundle/`.
 
-The remote page URLs and toolbar are created from Rust in
-`src-tauri/src/lib.rs`; the config window uses `create: false` so Tauri does
-not create a second default window.
+Site windows are created in `src-tauri/src/lib.rs` and load the injected
+toolbar from `src-tauri/src/site_toolbar.js`. Run `npm test` to check toolbar
+navigation and reading-position reporting with simulated page events.
 
 ## Release signing and notarization
 
