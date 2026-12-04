@@ -1,5 +1,6 @@
 const form = document.getElementById('settings');
 const fields = document.getElementById('fields');
+const save = document.getElementById('save');
 const enabled = document.getElementById('enabled');
 const builtIn = document.getElementById('built-in');
 const custom = document.getElementById('custom');
@@ -16,14 +17,16 @@ function field(text, type, value) {
   const label = document.createElement('label');
   const input = document.createElement('input');
   input.type = type;
+  input.setAttribute('aria-label', text);
   if (type === 'checkbox') {
     input.checked = value;
     label.className = 'check';
-    label.append(input, text);
+    label.append(input);
   } else {
     input.value = value;
     input.required = true;
-    label.append(text, input);
+    input.placeholder = text;
+    label.append(input);
   }
   return { label, input };
 }
@@ -40,7 +43,10 @@ function addRow({ id, title = '', url = '' } = {}, preload = false) {
   remove.className = 'remove';
   remove.textContent = '移除';
   remove.onclick = () => row.remove();
-  row.append(name.label, address.label, load.label, remove);
+  const inputs = document.createElement('div');
+  inputs.className = 'inputs';
+  inputs.append(name.label, address.label);
+  row.append(inputs, load.label, remove);
   custom.append(row);
   return name.input;
 }
@@ -84,7 +90,7 @@ form.addEventListener('submit', async (event) => {
     return { id: row.dataset.id === undefined ? null : Number(row.dataset.id),
       title: title.value, url: url.value, preload: preload.checked };
   });
-  fields.disabled = true;
+  fields.disabled = save.disabled = true;
   status.textContent = '正在保存…';
   try {
     render(await invoke('save_site_settings', {
@@ -97,11 +103,11 @@ form.addEventListener('submit', async (event) => {
   } catch (error) {
     status.textContent = String(error);
   } finally {
-    fields.disabled = false;
+    fields.disabled = save.disabled = false;
   }
 });
 
 invoke('get_site_settings').then((settings) => {
   render(settings);
-  fields.disabled = false;
+  fields.disabled = save.disabled = false;
 }, () => { status.textContent = '无法读取站点设置。请重新打开设置窗口。'; });
