@@ -20,7 +20,7 @@ use objc2_web_kit::WKWebView;
 #[cfg(target_os = "macos")]
 use std::ptr::NonNull;
 use tauri::{
-    menu::{AboutMetadata, CheckMenuItem, MenuBuilder, MenuItem, SubmenuBuilder},
+    menu::{CheckMenuItem, MenuBuilder, MenuItem, SubmenuBuilder},
     webview::{PageLoadEvent, WebviewWindowBuilder},
     window::Color,
     AppHandle, LogicalPosition, LogicalSize, Manager, RunEvent, Theme, Url, WebviewUrl,
@@ -300,12 +300,15 @@ fn build_site_window(
         .unwrap_or_else(|| format!("www.{host}"));
     alias.set_host(Some(&alias_host)).expect("valid alias");
     let mode = theme_mode.persist_key();
+    let scroll_restore_url = serde_json::to_string(&(scroll_y > 0).then(|| initial_url.as_str()))
+        .expect("serializable scroll restore URL");
     let toolbar_script = format!(
         "window.__linuxdo_desktop_site = '{}';\n\
          window.__linuxdo_desktop_site_page = ['{}', '{}'].includes(location.origin);\n\
          window.__linuxdo_desktop_theme = '{mode}';\n\
          window.__linuxdo_desktop_toolbar_hidden = {};\n\
-         window.__linuxdo_desktop_toolbar_compact = {compact};\n{TOOLBAR_SCRIPT}",
+         window.__linuxdo_desktop_toolbar_compact = {compact};\n\
+         window.__linuxdo_desktop_initial_scroll_url = {scroll_restore_url};\n{TOOLBAR_SCRIPT}",
         site.home_url(),
         home.origin().ascii_serialization(),
         alias.origin().ascii_serialization(),
@@ -339,20 +342,23 @@ fn build_site_window(
             let mode = theme_mode.persist_key();
             let hidden = !show_toolbar;
             let system_dark = window.theme().ok() == Some(Theme::Dark);
+            let scroll_restore = if restore_pending.swap(false, Ordering::Relaxed)
+                && payload.url() == &initial_url
+            {
+                let url = serde_json::to_string(initial_url.as_str()).expect("serializable URL");
+                format!("window.__linuxdo_desktop_restore_scroll?.({url}, {scroll_y});")
+            } else {
+                "window.__linuxdo_desktop_release_initial_scroll?.();".into()
+            };
             let _ = window.eval(format!(
                 "if (!window.__linuxdo_desktop_refresh_toolbar) {{ {fallback_script} }}\n\
                  window.__linuxdo_desktop_toolbar_hidden = {hidden};\n\
                  window.__linuxdo_desktop_toolbar_compact = {compact};\n\
                  window.__linuxdo_desktop_theme = '{mode}';\n\
                  window.__linuxdo_desktop_system_dark = {system_dark};\n\
-                 window.__linuxdo_desktop_refresh_toolbar?.();"
+                 window.__linuxdo_desktop_refresh_toolbar?.();\n\
+                 {scroll_restore}"
             ));
-            if restore_pending.swap(false, Ordering::Relaxed) && payload.url() == &initial_url {
-                let url = serde_json::to_string(initial_url.as_str()).expect("serializable URL");
-                let _ = window.eval(format!(
-                    "window.__linuxdo_desktop_restore_scroll?.({url}, {scroll_y});"
-                ));
-            }
             if site_for_url(payload.url()) != Some(site) {
                 if let Err(error) = update_page_theme(app, &window, false) {
                     eprintln!("Could not update window appearance: {error}");
@@ -715,6 +721,18 @@ fn settings_path(app: &AppHandle) -> Option<std::path::PathBuf> {
         .app_data_dir()
         .ok()
         .map(|dir| dir.join("settings.json"))
+}
+
+fn lock_app_data(directory: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::create_dir_all(directory)?;
+    // Keep the lock file in place. The OS releases the lock when the app exits.
+    let file = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(directory.join("instance.lock"))?;
+    file.try_lock()?;
+    Ok(file)
 }
 
 fn decode_settings(bytes: std::io::Result<Vec<u8>>) -> Result<AppState, String> {
@@ -1082,7 +1100,7 @@ fn build_app_menu(app: &AppHandle, active: Site, theme_mode: ThemeMode) -> tauri
     // items (services, hide, hide_others) only exist there.
     #[cfg(target_os = "macos")]
     let app_menu = SubmenuBuilder::new(app, "LinuxDo")
-        .about(Some(AboutMetadata {
+        .about(Some(tauri::menu::AboutMetadata {
             name: Some("LinuxDo Desktop".into()),
             version: Some("0.1.0".into()),
             ..Default::default()
@@ -1488,6 +1506,20 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while running LinuxDo desktop application");
 
+    let _data_lock = match app.path().app_data_dir() {
+        Ok(directory) => match lock_app_data(&directory) {
+            Ok(lock) => Some(lock),
+            Err(error) => {
+                eprintln!(
+                    "Could not lock LinuxDo data directory {}: {error}",
+                    directory.display()
+                );
+                return;
+            }
+        },
+        Err(_) => None,
+    };
+
     app.run(|app, event| match event {
         RunEvent::ExitRequested { code, api, .. } if code != Some(tauri::RESTART_EXIT_CODE) => {
             match EXIT_CAPTURE.compare_exchange(
@@ -1584,6 +1616,18 @@ fn capture_reading_before_exit(app: &AppHandle, code: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn data_directory_lock_rejects_a_second_writer_then_releases() {
+        let directory =
+            std::env::temp_dir().join(format!("mylindo-data-lock-{}", std::process::id()));
+        let first = lock_app_data(&directory).unwrap();
+        let second = lock_app_data(&directory).unwrap_err();
+        assert_eq!(second.kind(), std::io::ErrorKind::WouldBlock);
+        drop(first);
+        drop(lock_app_data(&directory).unwrap());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn reading_positions_follow_the_current_url_and_accept_legacy_settings() {

@@ -7,35 +7,53 @@
   const systemTheme = window.matchMedia('(prefers-color-scheme: dark)');
   const invoke = (command, args) =>
     window.__TAURI_INTERNALS__.invoke(command, args);
-  window.__linuxdo_desktop_restore_scroll = (url, y) => {
-    const controller = new AbortController();
-    const { signal } = controller;
-    for (const event of ['wheel', 'touchstart', 'pointerdown', 'keydown', 'pagehide']) {
-      window.addEventListener(event, () => controller.abort(), { once: true, passive: true, signal });
+  let restoreUrl = window.__linuxdo_desktop_initial_scroll_url === location.href
+    ? location.href : undefined;
+  let restoreObserver;
+  let restoreStarted = false;
+  const cancelScrollRestore = () => {
+    restoreUrl = undefined;
+    restoreObserver?.disconnect();
+    restoreObserver = undefined;
+  };
+  for (const event of ['wheel', 'touchmove', 'pointerdown']) {
+    window.addEventListener(event, cancelScrollRestore, { passive: true, capture: true });
+  }
+  window.addEventListener('keydown', (event) => {
+    if (!event.metaKey && !event.ctrlKey &&
+        [' ', 'ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End'].includes(event.key)) {
+      cancelScrollRestore();
     }
+  }, { capture: true });
+  window.__linuxdo_desktop_restore_scroll = (url, y) => {
+    if (restoreUrl !== url || location.href !== url) return;
+    restoreStarted = true;
     const deadline = performance.now() + 2500;
     const restore = () => {
-      if (signal.aborted) return;
-      if (location.href !== url) {
-        controller.abort();
-        return;
-      }
+      if (restoreUrl !== url || location.href !== url) return;
       const root = document.scrollingElement;
-      if (root && (root.scrollHeight - root.clientHeight >= y || performance.now() >= deadline)) {
+      if (root && root.scrollHeight - root.clientHeight >= y) {
+        cancelScrollRestore();
         window.scrollTo({ top: y, behavior: 'instant' });
-        controller.abort();
       } else if (performance.now() < deadline) {
         requestAnimationFrame(restore);
-      } else {
-        controller.abort();
+      } else if (!restoreObserver && typeof ResizeObserver === 'function') {
+        // Async content can make the offset reachable after the first layout.
+        restoreObserver = new ResizeObserver(restore);
+        if (root) restoreObserver.observe(root);
+        if (document.body && document.body !== root) restoreObserver.observe(document.body);
       }
     };
     requestAnimationFrame(restore);
+  };
+  window.__linuxdo_desktop_release_initial_scroll = () => {
+    if (!restoreStarted) cancelScrollRestore();
   };
   let host;
   let theme;
   let pageDark = false;
   let reportedPageDark;
+  let pendingThemeReport;
   let themeFrame;
   const applyTheme = () => {
     const mode = window.__linuxdo_desktop_theme || 'system';
@@ -58,7 +76,11 @@
     if (!match || (match[4] !== undefined && Number(match[4]) < 0.5)) return null;
     return .2126 * match[1] + .7152 * match[2] + .0722 * match[3] < 128;
   };
-  const queuePageTheme = () => {
+  const queuePageTheme = (force = false) => {
+    if (force) {
+      reportedPageDark = undefined;
+      pendingThemeReport = undefined;
+    }
     if (!window.__linuxdo_desktop_site_page || themeFrame !== undefined) return;
     themeFrame = requestAnimationFrame(() => {
       themeFrame = undefined;
@@ -68,9 +90,17 @@
       pageDark = isDarkColor(getComputedStyle(body).backgroundColor) ??
         isDarkColor(getComputedStyle(root).backgroundColor) ?? false;
       applyTheme();
-      if (pageDark === reportedPageDark) return;
-      reportedPageDark = pageDark;
-      invoke('report_page_theme', { dark: pageDark }).catch(() => {});
+      if (pendingThemeReport ? pendingThemeReport.dark === pageDark : pageDark === reportedPageDark) return;
+      const report = { dark: pageDark };
+      pendingThemeReport = report;
+      reportedPageDark = undefined;
+      Promise.resolve().then(() => invoke('report_page_theme', report)).then(() => {
+        if (pendingThemeReport !== report) return;
+        reportedPageDark = report.dark;
+        pendingThemeReport = undefined;
+      }, () => {
+        if (pendingThemeReport === report) pendingThemeReport = undefined;
+      });
     });
   };
   const chromeStyles = document.createElement('style');
@@ -318,7 +348,7 @@
       // The initial page may still be waiting to restore its saved offset.
       return {
         url,
-        scrollY: scrollY > 0 || observedScroll ? scrollY : undefined,
+        scrollY: restoreUrl !== url && (scrollY > 0 || observedScroll) ? scrollY : undefined,
         revision: nextRevision(),
       };
     };
@@ -349,10 +379,21 @@
       // document has become the site's saved page.
       if (!restored && href === observedUrl) return;
       reportScroll();
-      if (href !== observedUrl) observedScroll = false;
+      const sameDocument = observedUrl !== '';
+      if (href !== observedUrl) {
+        observedScroll = false;
+        if (restoreUrl !== href) cancelScrollRestore();
+      }
       observedUrl = href;
       if (window.__linuxdo_desktop_site_page) {
-        reportReadingState({ url: href });
+        if (sameDocument || restored) {
+          requestAnimationFrame(() => {
+            if (location.href !== href) return;
+            reportReadingState(restoreUrl === href ? { url: href } : captureScroll());
+          });
+        } else {
+          reportReadingState({ url: href });
+        }
       }
     };
     const reportScroll = () => {
@@ -363,7 +404,7 @@
       pendingScroll = undefined;
     };
     const queueScrollReport = () => {
-      if (!window.__linuxdo_desktop_site_page || location.href !== observedUrl) return;
+      if (!window.__linuxdo_desktop_site_page || location.href !== observedUrl || restoreUrl === observedUrl) return;
       observedScroll = true;
       pendingScroll = captureScroll();
       if (scrollTimer === undefined) scrollTimer = setTimeout(reportScroll, 400);
@@ -376,7 +417,10 @@
       if (document.hidden && scrollTimer !== undefined) reportScroll();
       if (!document.hidden) retryReadingState();
     });
-    window.addEventListener('focus', retryReadingState);
+    window.addEventListener('focus', () => {
+      retryReadingState();
+      queuePageTheme(pendingThemeReport !== undefined);
+    });
     const updateAddress = (event) => {
       address.value = window.location.href;
       address.title = window.location.href;
@@ -384,8 +428,6 @@
       site.value = selectedSite;
       const restored = event?.type === 'pageshow' && event.persisted;
       reportUrl(restored);
-      // WebKit can restore the scroll offset without firing a scroll event.
-      if (restored) requestAnimationFrame(queueScrollReport);
       queuePageTheme();
     };
     updateAddress();
@@ -485,6 +527,9 @@
   };
   window.__linuxdo_desktop_refresh_toolbar = refresh;
   window.addEventListener('desktop-theme-changed', applyTheme);
+  window.addEventListener('pageshow', (event) => {
+    if (event.persisted) queuePageTheme(true);
+  });
   systemTheme.addEventListener('change', () => {
     applyTheme();
     queuePageTheme();

@@ -12,7 +12,9 @@ function createHarness() {
   let lastRevision = 0;
   let now = 0;
   const scrollResponses = new Map();
-  function newPage(path) {
+  const themeReports = [];
+  let failNextTheme = false;
+  function newPage(path, initialOffset) {
     const window = new EventTarget();
     const document = new EventTarget();
     const location = { href: 'https://linux.do/' + path };
@@ -21,20 +23,32 @@ function createHarness() {
       toggleAttribute() {}, style: { setProperty() {} },
     });
     Object.assign(document, {
-      documentElement: makeElement(), createElement: makeElement, readyState: 'complete',
+      body: makeElement(), documentElement: makeElement(), createElement: makeElement, readyState: 'complete',
     });
     const frames = [];
     const timers = new Map();
+    const resizeObservers = new Set();
     const fire = (type, fields = {}) => window.dispatchEvent(Object.assign(new Event(type), fields));
     Object.assign(window, {
       location, top: window, scrollY: 0, matchMedia: () => new EventTarget(),
-      history: { pushState(_state, _title, url) { location.href = url; }, replaceState() {} },
+      history: {
+        pushState(_state, _title, url) { location.href = url; },
+        replaceState(_state, _title, url) { location.href = url; },
+      },
       __linuxdo_desktop_site_page: true,
+      __linuxdo_desktop_initial_scroll_url: initialOffset === undefined ? undefined : location.href,
       __TAURI_INTERNALS__: {
-        async invoke(command, { url, scrollY, revision }) {
+        async invoke(command, { url, scrollY, revision, dark }) {
+          if (command === 'report_page_theme') {
+            themeReports.push(dark);
+            if (failNextTheme) {
+              failNextTheme = false;
+              throw Error('simulated rejected theme report');
+            }
+          }
           if (command !== 'report_site_url') return;
           reports.push({ url, scrollY });
-          if (failNextUrl && scrollY === undefined) {
+          if (failNextUrl) {
             failNextUrl = false;
             throw Error('simulated rejected IPC');
           }
@@ -48,14 +62,22 @@ function createHarness() {
     });
     vm.runInNewContext(script, {
       window, document, location, console: { warn() {} },
+      getComputedStyle: () => ({ backgroundColor: 'rgb(20, 20, 20)' }),
       performance: { timeOrigin: 1000, now: () => ++now },
       requestAnimationFrame(callback) { frames.push(callback); return frames.length; },
       setTimeout(callback) { const id = Symbol(); timers.set(id, callback); return id; },
       clearTimeout(id) { timers.delete(id); },
       MutationObserver: class { observe() {} disconnect() {} },
+      ResizeObserver: class {
+        constructor(callback) { this.callback = callback; }
+        observe() { resizeObservers.add(this.callback); }
+        disconnect() { resizeObservers.delete(this.callback); }
+      },
     });
     return {
-      fire, location, window,
+      fire, location, window, document,
+      advanceClock(ms) { now += ms; },
+      resize() { for (const callback of resizeObservers) callback(); },
       async flush() {
         for (const frame of frames.splice(0)) frame();
         for (const timer of [...timers.values()]) timer();
@@ -69,7 +91,9 @@ function createHarness() {
     get saved() { return saved; },
     reports,
     scrollResponses,
+    themeReports,
     rejectNextUrl() { failNextUrl = true; },
+    rejectNextTheme() { failNextTheme = true; },
   };
 }
 
@@ -98,6 +122,83 @@ test('cached back and forward save the restored URL and scroll position', async 
   topic.fire('pageshow', { persisted: true });
   await topic.flush();
   assert.deepEqual(harness.saved, { url: topic.location.href, y: 1000 });
+});
+
+test('same-document URL updates preserve the offset without another scroll event', async () => {
+  const harness = createHarness();
+  const page = harness.newPage('t/topic/123');
+  page.scroll(850);
+  await page.flush();
+  page.window.history.replaceState({}, '', 'https://linux.do/t/topic/123#reply');
+  await page.flush();
+  assert.deepEqual(harness.saved, { url: page.location.href, y: 850 });
+});
+
+test('partial layout cannot overwrite a saved offset and delayed growth restores it', async () => {
+  const harness = createHarness();
+  const first = harness.newPage('t/topic/123');
+  first.scroll(8500);
+  await first.flush();
+  const page = harness.newPage('t/topic/123', 8500);
+  // Layout clamp happens before the native restore callback.
+  page.scroll(500);
+  await page.flush();
+  assert.equal(harness.saved.y, 8500);
+
+  const root = page.document.scrollingElement = { scrollHeight: 1500, clientHeight: 500 };
+  page.window.scrollTo = ({ top }) => page.scroll(Math.min(top, root.scrollHeight - root.clientHeight));
+  page.window.__linuxdo_desktop_restore_scroll(page.location.href, 8500);
+  page.advanceClock(2600);
+  await page.flush();
+  assert.equal(page.window.scrollY, 500);
+  assert.equal(page.window.__linuxdo_desktop_capture_reading().scrollY, undefined);
+  assert.equal(harness.saved.y, 8500);
+
+  page.window.__linuxdo_desktop_release_initial_scroll();
+  root.scrollHeight = 11000;
+  page.resize();
+  await page.flush();
+  assert.equal(page.window.scrollY, 8500);
+  assert.equal(page.window.__linuxdo_desktop_capture_reading().scrollY, 8500);
+});
+
+test('a later document at the initial URL releases the unused restore guard', async () => {
+  const harness = createHarness();
+  const page = harness.newPage('t/topic/123', 8500);
+  page.window.__linuxdo_desktop_release_initial_scroll();
+  page.scroll(200);
+  await page.flush();
+  assert.equal(harness.saved.y, 200);
+});
+
+test('user scrolling cancels a pending automatic restore', async () => {
+  const harness = createHarness();
+  const page = harness.newPage('t/topic/123', 8500);
+  const root = page.document.scrollingElement = { scrollHeight: 1500, clientHeight: 500 };
+  page.window.scrollTo = ({ top }) => page.scroll(top);
+  page.window.__linuxdo_desktop_restore_scroll(page.location.href, 8500);
+  page.fire('wheel');
+  page.scroll(250);
+  root.scrollHeight = 11000;
+  await page.flush();
+  assert.equal(harness.saved.y, 250);
+});
+
+test('failed theme reports retry on focus and cached pages report their theme again', async () => {
+  const harness = createHarness();
+  harness.rejectNextTheme();
+  const page = harness.newPage('latest');
+  await page.flush();
+  assert.deepEqual(harness.themeReports, [true]);
+  page.fire('focus');
+  await page.flush();
+  assert.deepEqual(harness.themeReports, [true, true]);
+  page.fire('focus');
+  await page.flush();
+  assert.equal(harness.themeReports.length, 2);
+  page.fire('pageshow', { persisted: true });
+  await page.flush();
+  assert.deepEqual(harness.themeReports, [true, true, true]);
 });
 
 test('scrolling retries a rejected SPA URL report before sending the offset', async () => {
