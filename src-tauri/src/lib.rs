@@ -27,9 +27,9 @@ use tauri::{
     WebviewWindow, WindowEvent, Wry,
 };
 
-// Supported sites. The active site's window is created first and the remaining
-// site windows are preloaded hidden during startup, then kept alive for the
-// whole session so every site keeps its position, history and login state.
+mod reading_list;
+
+// Windows are created on first use and kept alive for the session.
 const LINUXDO_URL: &str = "https://linux.do/";
 const JUEJIN_URL: &str = "https://juejin.cn/";
 const V2EX_URL: &str = "https://v2ex.com/";
@@ -172,6 +172,7 @@ struct AppState {
     active: Site,
     /// Whether the floating toolbar is shown, remembered across restarts.
     show_toolbar: bool,
+    compact_toolbar: bool,
     /// Theme preference remembered across restarts. System follows the OS.
     theme_mode: ThemeMode,
     /// Sites currently displaying their own dark palette, keyed by window.
@@ -179,6 +180,7 @@ struct AppState {
     /// Last URL each site was left on, reported by the toolbar script;
     /// remembered across restarts so a site reopens where reading stopped.
     site_urls: std::collections::BTreeMap<Site, Url>,
+    scroll_positions: std::collections::BTreeMap<Site, u32>,
 }
 
 type SharedState = Mutex<AppState>;
@@ -187,6 +189,7 @@ type SharedState = Mutex<AppState>;
 struct MenuState {
     theme_items: [(ThemeMode, CheckMenuItem<Wry>); 3],
     site_items: Vec<(Site, CheckMenuItem<Wry>)>,
+    compact_toolbar: CheckMenuItem<Wry>,
 }
 
 fn sync_theme_menu(app: &AppHandle, mode: ThemeMode) {
@@ -219,6 +222,31 @@ const TOOLBAR_SCRIPT: &str = r#"
   const systemTheme = window.matchMedia('(prefers-color-scheme: dark)');
   const invoke = (command, args) =>
     window.__TAURI_INTERNALS__.invoke(command, args);
+  window.__linuxdo_desktop_restore_scroll = (url, y) => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    for (const event of ['wheel', 'touchstart', 'pointerdown', 'keydown', 'pagehide']) {
+      window.addEventListener(event, () => controller.abort(), { once: true, passive: true, signal });
+    }
+    const deadline = performance.now() + 2500;
+    const restore = () => {
+      if (signal.aborted) return;
+      if (location.href !== url) {
+        controller.abort();
+        return;
+      }
+      const root = document.scrollingElement;
+      if (root && (root.scrollHeight - root.clientHeight >= y || performance.now() >= deadline)) {
+        window.scrollTo({ top: y, behavior: 'instant' });
+        controller.abort();
+      } else if (performance.now() < deadline) {
+        requestAnimationFrame(restore);
+      } else {
+        controller.abort();
+      }
+    };
+    requestAnimationFrame(restore);
+  };
   let host;
   let theme;
   let pageDark = false;
@@ -233,8 +261,11 @@ const TOOLBAR_SCRIPT: &str = r#"
     }
     if (theme && theme.value !== mode) theme.value = mode;
     document.documentElement?.toggleAttribute('data-linuxdo-desktop-dark', dark);
-    if (host) host.style.setProperty('display',
-      window.__linuxdo_desktop_toolbar_hidden ? 'none' : 'block', 'important');
+    if (host) {
+      host.toggleAttribute('data-compact', window.__linuxdo_desktop_toolbar_compact);
+      host.style.setProperty('display',
+        window.__linuxdo_desktop_toolbar_hidden ? 'none' : 'block', 'important');
+    }
   };
   // Sites can change their own palette without changing the OS preference.
   const isDarkColor = (color) => {
@@ -359,6 +390,16 @@ const TOOLBAR_SCRIPT: &str = r#"
           outline: 2px solid #3274d9;
           outline-offset: 1px;
         }
+        :host([data-compact]:not([data-address-open])) .address {
+          display: none;
+        }
+        :host([data-compact][data-address-open]) .address {
+          position: absolute;
+          top: -54px;
+          left: 50%;
+          transform: translateX(-50%);
+          width: min(480px, calc(100% - 36px));
+        }
         .address svg { flex: 0 0 16px; width: 16px; height: 16px; }
         .address input {
           box-sizing: border-box;
@@ -468,22 +509,51 @@ const TOOLBAR_SCRIPT: &str = r#"
     const address = shadow.getElementById('address');
     let selectedSite = '';
     let reportedUrl = '';
-    const reportUrl = () => {
+    let scrollTimer;
+    let pendingScroll;
+    let readingState = Promise.resolve();
+    const reportReadingState = (snapshot) => {
+      readingState = readingState.then(() => invoke('report_site_url', snapshot)).catch(() => {});
+    };
+    const reportUrl = (restored) => {
       const href = window.location.href;
-      // Tell Rust where this site was left so the next launch can reopen
-      // the same page. Deduplicate: SPA apps fire this on every route change.
-      if (href === reportedUrl) return;
+      // A cached document retains its last reported URL even after another
+      // document has become the site's saved page.
+      if (!restored && href === reportedUrl) return;
+      reportScroll();
       reportedUrl = href;
       if (window.__linuxdo_desktop_site_page) {
-        invoke('report_site_url', { url: href }).catch(() => {});
+        reportReadingState({ url: href });
       }
     };
-    const updateAddress = () => {
+    const reportScroll = () => {
+      clearTimeout(scrollTimer);
+      scrollTimer = undefined;
+      if (!pendingScroll) return;
+      reportReadingState(pendingScroll);
+      pendingScroll = undefined;
+    };
+    const queueScrollReport = () => {
+      if (!window.__linuxdo_desktop_site_page || location.href !== reportedUrl) return;
+      pendingScroll = { url: reportedUrl, scrollY: Math.max(0, Math.round(window.scrollY)) };
+      if (scrollTimer === undefined) scrollTimer = setTimeout(reportScroll, 400);
+    };
+    window.addEventListener('scroll', queueScrollReport, { passive: true });
+    window.addEventListener('pagehide', () => {
+      if (scrollTimer !== undefined) reportScroll();
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden && scrollTimer !== undefined) reportScroll();
+    });
+    const updateAddress = (event) => {
       address.value = window.location.href;
       address.title = window.location.href;
       selectedSite = window.__linuxdo_desktop_site_page ? window.__linuxdo_desktop_site : '';
       site.value = selectedSite;
-      reportUrl();
+      const restored = event?.type === 'pageshow' && event.persisted;
+      reportUrl(restored);
+      // WebKit can restore the scroll offset without firing a scroll event.
+      if (restored) requestAnimationFrame(queueScrollReport);
       queuePageTheme();
     };
     updateAddress();
@@ -501,6 +571,11 @@ const TOOLBAR_SCRIPT: &str = r#"
       window.addEventListener(event, updateAddress);
     }
     address.addEventListener('focus', () => address.select());
+    address.addEventListener('blur', () => host.removeAttribute('data-address-open'));
+    address.addEventListener('keydown', (event) => {
+      event.stopPropagation();
+      if (event.key === 'Escape') address.blur();
+    });
     for (const control of [back, forward, refresh, site, theme, address]) {
       control.addEventListener('mousedown', stop);
       control.addEventListener('click', stop);
@@ -542,7 +617,10 @@ const TOOLBAR_SCRIPT: &str = r#"
     });
     // Focusing the host focuses the address input inside the closed shadow
     // root; the input's focus handler selects the URL for copying.
-    host.addEventListener('focus', () => address.focus());
+    host.addEventListener('focus', () => {
+      host.setAttribute('data-address-open', '');
+      address.focus();
+    });
     root.append(chromeStyles, host);
     applyTheme();
   };
@@ -618,16 +696,29 @@ fn build_site_window(
     site: Site,
     url: Url,
     origin: Option<WindowOrigin>,
+    restore_reading: bool,
 ) -> tauri::Result<WebviewWindow> {
     let navigation_app = app.clone();
     let navigation_label = site.label().to_owned();
-    let (theme_mode, show_toolbar) = app
+    let (theme_mode, show_toolbar, compact, scroll_y) = app
         .try_state::<SharedState>()
         .map(|state| {
             let state = state.lock().unwrap();
-            (state.theme_mode, state.show_toolbar)
+            let scroll_y = if restore_reading && state.site_urls.get(&site) == Some(&url) {
+                state.scroll_positions.get(&site).copied().unwrap_or(0)
+            } else {
+                0
+            };
+            (
+                state.theme_mode,
+                state.show_toolbar,
+                state.compact_toolbar,
+                scroll_y,
+            )
         })
-        .unwrap_or((ThemeMode::System, true));
+        .unwrap_or((ThemeMode::System, true, false, 0));
+    let initial_url = url.clone();
+    let restore_pending = AtomicBool::new(scroll_y > 0);
     let mut builder = WebviewWindowBuilder::new(app, site.label(), WebviewUrl::External(url))
         .title(site.title())
         .inner_size(1280.0, 820.0)
@@ -663,7 +754,8 @@ fn build_site_window(
         "window.__linuxdo_desktop_site = '{}';\n\
          window.__linuxdo_desktop_site_page = ['{}', '{}'].includes(location.origin);\n\
          window.__linuxdo_desktop_theme = '{mode}';\n\
-         window.__linuxdo_desktop_toolbar_hidden = {};\n{TOOLBAR_SCRIPT}",
+         window.__linuxdo_desktop_toolbar_hidden = {};\n\
+         window.__linuxdo_desktop_toolbar_compact = {compact};\n{TOOLBAR_SCRIPT}",
         site.home_url(),
         home.origin().ascii_serialization(),
         alias.origin().ascii_serialization(),
@@ -678,13 +770,18 @@ fn build_site_window(
                 return;
             }
             let app = window.app_handle();
-            let (active, show_toolbar, theme_mode) = app
+            let (active, show_toolbar, theme_mode, compact) = app
                 .try_state::<SharedState>()
                 .map(|state| {
                     let state = state.lock().unwrap();
-                    (state.active, state.show_toolbar, state.theme_mode)
+                    (
+                        state.active,
+                        state.show_toolbar,
+                        state.theme_mode,
+                        state.compact_toolbar,
+                    )
                 })
-                .unwrap_or((Site::LinuxDo, true, ThemeMode::System));
+                .unwrap_or((Site::LinuxDo, true, ThemeMode::System, false));
             // First paint: show only the window that is supposed to be the
             // active site; the hidden one stays hidden until a site switch.
             if active.label() == window.label()
@@ -694,6 +791,12 @@ fn build_site_window(
                 ensure_window_opaque(&window);
                 let _ = window.show();
                 let _ = window.set_focus();
+                if let Some(startup) = STARTUP_TIMING.get() {
+                    eprintln!(
+                        "First site load finished in {} ms",
+                        startup.elapsed().as_millis()
+                    );
+                }
             }
             // Recover on documents where the initialization script was skipped.
             let mode = theme_mode.persist_key();
@@ -702,10 +805,17 @@ fn build_site_window(
             let _ = window.eval(format!(
                 "if (!window.__linuxdo_desktop_refresh_toolbar) {{ {fallback_script} }}\n\
                  window.__linuxdo_desktop_toolbar_hidden = {hidden};\n\
+                 window.__linuxdo_desktop_toolbar_compact = {compact};\n\
                  window.__linuxdo_desktop_theme = '{mode}';\n\
                  window.__linuxdo_desktop_system_dark = {system_dark};\n\
                  window.__linuxdo_desktop_refresh_toolbar?.();"
             ));
+            if restore_pending.swap(false, Ordering::Relaxed) && payload.url() == &initial_url {
+                let url = serde_json::to_string(initial_url.as_str()).expect("serializable URL");
+                let _ = window.eval(format!(
+                    "window.__linuxdo_desktop_restore_scroll?.({url}, {scroll_y});"
+                ));
+            }
             if site_for_url(payload.url()) != Some(site) {
                 if let Err(error) = update_page_theme(app, &window, false) {
                     eprintln!("Could not update window appearance: {error}");
@@ -766,6 +876,7 @@ fn build_site_window(
 }
 
 static WINDOW_SHOWN_ONCE: AtomicBool = AtomicBool::new(false);
+static STARTUP_TIMING: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
 fn ensure_window_opaque(window: &WebviewWindow) {
     #[cfg(target_os = "macos")]
@@ -854,7 +965,9 @@ fn install_macos_activation_observer(app: &AppHandle) {
 fn reveal_site_window(app: &AppHandle, target: Site, url: Option<Url>) -> tauri::Result<()> {
     if let Some(incoming) = app.get_webview_window(target.label()) {
         if let Some(url) = url {
-            incoming.navigate(url)?;
+            if incoming.url().ok().as_ref() != Some(&url) {
+                incoming.navigate(url)?;
+            }
         }
         if incoming.is_visible().unwrap_or(false) {
             // Already the visible site (e.g. Cmd+1 while on LinuxDo); ensure
@@ -869,11 +982,12 @@ fn reveal_site_window(app: &AppHandle, target: Site, url: Option<Url>) -> tauri:
         sync_visible_geometry(app, &incoming)?;
         show_site_window(&incoming)?;
     } else {
+        let restore_reading = url.is_none();
         let resume = url
             .or_else(|| resume_url(app, target))
             .unwrap_or_else(|| target.home_url().parse().expect("valid site URL"));
         let origin = visible_window_origin(app);
-        let incoming = build_site_window(app, target, resume, origin)?;
+        let incoming = build_site_window(app, target, resume, origin, restore_reading)?;
         show_site_window(&incoming)?;
     }
     for site in Site::all() {
@@ -1018,23 +1132,15 @@ fn settings_path(app: &AppHandle) -> Option<std::path::PathBuf> {
 }
 
 fn load_settings(app: &AppHandle) -> AppState {
-    let defaults = AppState {
-        active: Site::LinuxDo,
-        show_toolbar: true,
-        theme_mode: ThemeMode::System,
-        dark_pages: Default::default(),
-        site_urls: std::collections::BTreeMap::new(),
-    };
-    let Some(path) = settings_path(app) else {
-        return defaults;
-    };
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return defaults;
-    };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return defaults;
-    };
-    let site_urls = value
+    let value = settings_path(app)
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(serde_json::Value::Null);
+    settings_from_json(&value)
+}
+
+fn settings_from_json(value: &serde_json::Value) -> AppState {
+    let site_urls: std::collections::BTreeMap<Site, Url> = value
         .get("site_urls")
         .and_then(|v| v.as_object())
         .map(|entries| {
@@ -1043,11 +1149,21 @@ fn load_settings(app: &AppHandle) -> AppState {
                 .filter_map(|(key, url)| {
                     let site = Site::from_persisted(key)?;
                     let url = url.as_str()?.parse().ok()?;
-                    Some((site, url))
+                    (site_for_url(&url) == Some(site)).then_some((site, url))
                 })
                 .collect()
         })
         .unwrap_or_default();
+    let scroll_positions = site_urls
+        .keys()
+        .filter_map(|site| {
+            let y = value
+                .get("scroll_positions")?
+                .get(site.persist_key())?
+                .as_u64()?;
+            Some((*site, u32::try_from(y).ok()?))
+        })
+        .collect();
     AppState {
         active: value
             .get("active")
@@ -1058,6 +1174,10 @@ fn load_settings(app: &AppHandle) -> AppState {
             .get("show_toolbar")
             .and_then(|v| v.as_bool())
             .unwrap_or(true),
+        compact_toolbar: value
+            .get("compact_toolbar")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
         theme_mode: value
             .get("theme_mode")
             .and_then(|v| v.as_str())
@@ -1065,6 +1185,7 @@ fn load_settings(app: &AppHandle) -> AppState {
             .unwrap_or(ThemeMode::System),
         dark_pages: Default::default(),
         site_urls,
+        scroll_positions,
     }
 }
 
@@ -1085,14 +1206,26 @@ fn save_settings(app: &AppHandle, state: &AppState) {
     let text = serde_json::json!({
         "active": state.active.persist_key(),
         "show_toolbar": state.show_toolbar,
+        "compact_toolbar": state.compact_toolbar,
         "theme_mode": state.theme_mode.persist_key(),
         "site_urls": site_urls,
+        "scroll_positions": state.scroll_positions.iter()
+            .map(|(site, y)| (site.persist_key(), *y))
+            .collect::<std::collections::BTreeMap<_, _>>(),
     })
     .to_string();
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+    if let Err(error) = write_app_data(&path, text) {
+        eprintln!("Could not save settings: {error}");
     }
-    let _ = std::fs::write(&path, text);
+}
+
+fn write_app_data(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let temporary = path.with_extension("tmp");
+    std::fs::write(&temporary, bytes)?;
+    std::fs::rename(temporary, path)
 }
 
 /// Where `site` was last left, if the toolbar script reported it and it is
@@ -1142,7 +1275,12 @@ fn step_history(window: &WebviewWindow, forward: bool) -> tauri::Result<()> {
 /// Toolbar-script command: record the page a site is on so the next launch
 /// reopens on that page.
 #[tauri::command]
-fn report_site_url(app: AppHandle, window: WebviewWindow, url: String) -> Result<(), String> {
+fn report_site_url(
+    app: AppHandle,
+    window: WebviewWindow,
+    url: String,
+    scroll_y: Option<u32>,
+) -> Result<(), String> {
     let Ok(url) = Url::parse(&url) else {
         return Ok(());
     };
@@ -1156,15 +1294,30 @@ fn report_site_url(app: AppHandle, window: WebviewWindow, url: String) -> Result
         return Err("app state missing".into());
     };
     let mut state = state.lock().unwrap();
-    let unchanged = state
-        .site_urls
-        .get(&site)
-        .is_some_and(|current| current == &url);
-    if !unchanged {
-        state.site_urls.insert(site, url);
+    if record_reading_position(&mut state, site, url, scroll_y) {
         save_settings(&app, &state);
     }
     Ok(())
+}
+
+fn record_reading_position(
+    state: &mut AppState,
+    site: Site,
+    url: Url,
+    scroll_y: Option<u32>,
+) -> bool {
+    let same_page = state.site_urls.get(&site) == Some(&url);
+    if let Some(y) = scroll_y {
+        if same_page && state.scroll_positions.get(&site).copied().unwrap_or(0) != y {
+            state.scroll_positions.insert(site, y);
+            return true;
+        }
+    } else if !same_page {
+        state.site_urls.insert(site, url);
+        state.scroll_positions.remove(&site);
+        return true;
+    }
+    false
 }
 
 #[tauri::command]
@@ -1354,6 +1507,14 @@ fn build_app_menu(app: &AppHandle, active: Site, theme_mode: ThemeMode) -> tauri
         true,
         Some("CmdOrCtrl+Shift+B"),
     )?;
+    let compact = CheckMenuItem::with_id(
+        app,
+        "compact-toolbar",
+        "紧凑工具栏",
+        true,
+        app.state::<SharedState>().lock().unwrap().compact_toolbar,
+        None::<&str>,
+    )?;
     let theme_system = CheckMenuItem::with_id(
         app,
         "theme-system",
@@ -1393,6 +1554,7 @@ fn build_app_menu(app: &AppHandle, active: Site, theme_mode: ThemeMode) -> tauri
         .item(&focus_address)
         .item(&open_external)
         .item(&toggle_toolbar)
+        .item(&compact)
         .item(&theme_menu)
         .separator()
         .fullscreen()
@@ -1416,6 +1578,25 @@ fn build_app_menu(app: &AppHandle, active: Site, theme_mode: ThemeMode) -> tauri
     }
     let site_menu = site_menu.build()?;
 
+    let save_for_later = MenuItem::with_id(
+        app,
+        "save-for-later",
+        "保存当前页面",
+        true,
+        Some("CmdOrCtrl+Shift+D"),
+    )?;
+    let open_reading_list = MenuItem::with_id(
+        app,
+        "show-reading-list",
+        "打开稍后读",
+        true,
+        Some("CmdOrCtrl+Shift+L"),
+    )?;
+    let reading_menu = SubmenuBuilder::new(app, "稍后读")
+        .item(&save_for_later)
+        .item(&open_reading_list)
+        .build()?;
+
     let window_menu = SubmenuBuilder::new(app, "窗口")
         .minimize()
         .separator()
@@ -1427,6 +1608,7 @@ fn build_app_menu(app: &AppHandle, active: Site, theme_mode: ThemeMode) -> tauri
         .item(&edit_menu)
         .item(&view_menu)
         .item(&site_menu)
+        .item(&reading_menu)
         .item(&window_menu)
         .build()?;
 
@@ -1438,6 +1620,7 @@ fn build_app_menu(app: &AppHandle, active: Site, theme_mode: ThemeMode) -> tauri
             (ThemeMode::Dark, theme_dark),
         ],
         site_items,
+        compact_toolbar: compact,
     });
     Ok(())
 }
@@ -1486,6 +1669,32 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
             drop(state);
             apply_toolbar_visibility(app, visible);
         }
+        "compact-toolbar" => {
+            let shared = app.state::<SharedState>();
+            let mut state = shared.lock().unwrap();
+            state.compact_toolbar = !state.compact_toolbar;
+            let compact = state.compact_toolbar;
+            save_settings(app, &state);
+            drop(state);
+            let _ = app
+                .state::<MenuState>()
+                .compact_toolbar
+                .set_checked(compact);
+            for site in Site::all() {
+                if let Some(window) = app.get_webview_window(site.label()) {
+                    let _ = window.eval(format!(
+                        "window.__linuxdo_desktop_toolbar_compact = {compact}; \
+                         window.__linuxdo_desktop_refresh_toolbar?.();"
+                    ));
+                }
+            }
+        }
+        "save-for-later" => reading_list::save_current_page(app),
+        "show-reading-list" => {
+            if let Err(error) = reading_list::show(app) {
+                eprintln!("Could not show reading list: {error}");
+            }
+        }
         "theme-system" | "theme-light" | "theme-dark" => {
             if let Err(error) =
                 set_theme_mode(app.clone(), id.trim_start_matches("theme-").to_owned())
@@ -1509,14 +1718,20 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if std::env::var_os("MYLINDO_STARTUP_TIMING").is_some() {
+        let _ = STARTUP_TIMING.set(std::time::Instant::now());
+    }
     let app = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             navigate_history,
             report_site_url,
             set_theme_mode,
-            report_page_theme
+            report_page_theme,
+            reading_list::list_entries,
+            reading_list::update_entry,
+            reading_list::open_entry
         ])
-        .setup(|app| {
+        .setup(move |app| {
             let settings = load_settings(app.handle());
             let show_toolbar = settings.show_toolbar;
             let theme_mode = settings.theme_mode;
@@ -1525,27 +1740,20 @@ pub fn run() {
             // Manage state before building windows: the page-load handler
             // reads it to decide which site's window may show itself.
             app.manage(Mutex::new(settings));
+            app.manage(reading_list::load(app.handle()));
             apply_theme(app.handle(), theme_mode);
 
             // Create the remembered (or default) site's window first, reopening
             // the page that site was last left on.
             let resume = resume_url(app.handle(), active)
                 .unwrap_or_else(|| active.home_url().parse().expect("valid site URL"));
-            build_site_window(app.handle(), active, resume, None)?;
-
-            // Preload the other site WebViews while the app starts. This uses
-            // more memory, but switching becomes an immediate show/focus
-            // operation instead of waiting for window construction and the
-            // first page load in the middle of a user gesture.
-            for site in Site::all() {
-                if site == active || app.get_webview_window(site.label()).is_some() {
-                    continue;
-                }
-                let resume = resume_url(app.handle(), site)
-                    .unwrap_or_else(|| site.home_url().parse().expect("valid site URL"));
-                if let Err(error) = build_site_window(app.handle(), site, resume, None) {
-                    eprintln!("Could not preload {}: {error}", site.label());
-                }
+            build_site_window(app.handle(), active, resume, None, true)?;
+            if let Some(startup) = STARTUP_TIMING.get() {
+                eprintln!(
+                    "Initial WebViews: {} in {} ms",
+                    app.webview_windows().len(),
+                    startup.elapsed().as_millis()
+                );
             }
 
             build_app_menu(app.handle(), active, theme_mode)?;
@@ -1561,10 +1769,11 @@ pub fn run() {
             handle_menu_event(app, event.id().as_ref());
         })
         .on_window_event(|window, event| {
+            if Site::from_label(window.label()).is_none() {
+                return;
+            }
             if let WindowEvent::CloseRequested { api, .. } = event {
-                // Keep preloaded windows alive on macOS (hide on close so Dock
-                // reopen and site switching stay instant); exit on other
-                // platforms so hidden preloaded windows don't linger.
+                // Keep visited site windows alive on macOS for Dock reopen.
                 api.prevent_close();
                 #[cfg(target_os = "macos")]
                 {
@@ -1647,6 +1856,41 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reading_positions_follow_the_current_url_and_accept_legacy_settings() {
+        let first = Url::parse("https://linux.do/t/topic/123").unwrap();
+        let next = Url::parse("https://linux.do/t/topic/456").unwrap();
+        let site = Site::LinuxDo;
+        let mut state = settings_from_json(&serde_json::json!({
+            "site_urls": { "linuxdo": first.as_str() }
+        }));
+        assert_eq!(state.site_urls.get(&site), Some(&first));
+        assert!(!state.compact_toolbar);
+        assert!(state.scroll_positions.is_empty());
+        assert!(record_reading_position(
+            &mut state,
+            site,
+            first.clone(),
+            Some(800)
+        ));
+        assert!(!record_reading_position(
+            &mut state,
+            site,
+            first.clone(),
+            None
+        ));
+        assert_eq!(state.scroll_positions.get(&site), Some(&800));
+        assert!(record_reading_position(
+            &mut state,
+            site,
+            next.clone(),
+            None
+        ));
+        assert!(!record_reading_position(&mut state, site, first, Some(900)));
+        assert_eq!(state.site_urls.get(&site), Some(&next));
+        assert!(state.scroll_positions.is_empty());
+    }
 
     #[test]
     fn recognizes_site_pages_without_intercepting_login_providers() {

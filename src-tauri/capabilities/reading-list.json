@@ -1,0 +1,6 @@
+{
+  "identifier": "reading-list",
+  "description": "Local reading list window",
+  "windows": ["reading-list"],
+  "permissions": ["allow-reading-list"]
+}

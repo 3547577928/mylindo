@@ -17,3 +17,8 @@ commands.allow = ["set_theme_mode"]
 identifier = "allow-report-page-theme"
 description = "Allows the toolbar to report the site's current appearance."
 commands.allow = ["report_page_theme"]
+
+[[permission]]
+identifier = "allow-reading-list"
+description = "Allows the local reading list window to manage saved pages."
+commands.allow = ["list_entries", "update_entry", "open_entry"]

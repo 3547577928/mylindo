@@ -12,13 +12,13 @@ navigation and SPA history changes without a polling timer. Navigation
 controls sit at the bottom right. Menu items **站点** also switch sites with
 `Cmd+1`..`Cmd+5`.
 
-Each site gets its own WebView, created on first visit and kept for the
-whole session. Switching sites reveals the other window and hides the
+Startup loads only the last active site. Each additional site gets its own
+WebView on first visit and stays alive for the whole session. Switching sites reveals the other window and hides the
 current one — new windows are born with the visible window's position and
 size, so nothing jumps — and each site keeps its scroll position,
 back/forward history and login state; cookies are shared through the
 persistent data store either way. The last active site, toolbar visibility
-and the page each site was last left on are remembered across launches
+and the last URL and vertical scroll position per site are remembered across launches
 (`~/Library/Application Support/<identifier>/settings.json`), so the app
 and every site reopen where reading stopped.
 
@@ -40,7 +40,16 @@ and App menu items. `Cmd +/-/0` (and Ctrl+mouse wheel) zoom the page.
 启用了自己的深色配色，窗口边框、滚动条和工具栏也会变暗。
 
 底部地址栏和导航工具栏使用半透明磨砂背景，随浅色和深色模式调整。窗口背景保持不透明，帖子正文使用站点配色。
-站点窗口会在启动时后台预加载，切换时使用原生窗口淡入动画，减少切换期间的卡顿。
+在 **显示 → 紧凑工具栏** 中可以收起地址栏，按 `⌘L` 临时展开并选中网址，按 Esc 或点击页面后收起。
+
+用 **稍后读 → 保存当前页面**（`⌘⇧D`）保存跨站帖子，用 `⌘⇧L` 打开稍后读。可搜索标题，筛选已读或未读，也可以手动标记或移除条目。列表保存在应用数据目录的 `reading-list.json`。
+
+## macOS 导航回归检查
+
+1. 在 LinuxDo 列表滚动几屏，再点进帖子。用底部返回键回到原列表，确认列表位置，随后用前进键重新打开同一篇帖子。用 `⌘[` 和 `⌘]` 重复。
+2. 在掘金列表点开通常另开窗口的帖子，确认帖子在当前站点窗口打开。依次后退、前进，确认返回原列表并重新进入同一篇帖子。
+3. 在长帖中滚动，停留一秒后退出并重开。确认恢复到同一网址和阅读位置。切换到已访问的其他站点再切回，确认当前会话的页面和历史仍可使用。
+4. 用 `MYLINDO_STARTUP_TIMING=1 npm run dev` 查看启动创建的 WebView 数和首个站点加载耗时。冷启动应只创建一个站点窗口。比较改动前后的内存时，在活动监视器里记录相同站点和页面下的应用与 WebKit 子进程总内存。
 
 ## Prerequisites
 

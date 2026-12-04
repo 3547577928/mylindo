@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>稍后读</title>
+  <style>
+    :root { color-scheme: light dark; font: 14px -apple-system, BlinkMacSystemFont, sans-serif; }
+    body { margin: 0; color: CanvasText; background: Canvas; }
+    header { position: sticky; top: 0; background: Canvas; padding: 20px 24px 10px; }
+    h1 { margin: 0 0 14px; font-size: 23px; }
+    .filters, .actions { display: flex; gap: 8px; align-items: center; }
+    input, select, button { font: inherit; padding: 6px 10px; border: 1px solid #8886; border-radius: 7px; color: inherit; background: Canvas; }
+    button, select { cursor: pointer; }
+    input { flex: 1; min-width: 0; }
+    main { padding: 0 24px 20px; }
+    ul { margin: 0; padding: 0; list-style: none; }
+    li { display: flex; align-items: center; gap: 12px; padding: 12px 0; border-bottom: 1px solid #8885; }
+    li > div:first-child { flex: 1; min-width: 0; }
+    .title { display: block; text-align: left; font-weight: 600; padding: 0; border: 0; background: transparent; overflow-wrap: anywhere; }
+    .title:hover { text-decoration: underline; }
+    .site { display: block; margin-top: 5px; opacity: .74; font-size: 12px; }
+    .actions button { white-space: nowrap; }
+  </style>
+  <script src="reading-list.js" defer></script>
+</head>
+<body>
+  <header>
+    <h1>稍后读</h1>
+    <div class="filters">
+      <input id="search" type="search" placeholder="搜索标题" aria-label="搜索标题">
+      <select id="filter" aria-label="阅读状态">
+        <option value="all">全部</option>
+        <option value="unread">未读</option>
+        <option value="read">已读</option>
+      </select>
+    </div>
+  </header>
+  <main>
+    <p id="status" role="status"></p>
+    <ul id="entries"></ul>
+  </main>
+</body>
+</html>
