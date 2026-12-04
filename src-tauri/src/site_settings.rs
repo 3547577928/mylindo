@@ -1,0 +1,470 @@
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindowBuilder};
+
+use crate::{site::site_for_url, AppState, SharedState, Site};
+
+const LABEL: &str = "site-settings";
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(super) struct CustomSite {
+    pub id: u64,
+    pub title: String,
+    pub url: Url,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
+pub(super) struct SiteSettings {
+    pub custom: Vec<CustomSite>,
+    pub preload: BTreeSet<String>,
+    pub preload_enabled: bool,
+    next_id: u64,
+}
+
+#[derive(Deserialize)]
+pub(super) struct SiteInput {
+    id: Option<u64>,
+    title: String,
+    url: String,
+    preload: bool,
+}
+
+#[derive(Serialize)]
+pub(super) struct SiteSettingsView<'a> {
+    custom: &'a [CustomSite],
+    built_in: Vec<(String, &'static str)>,
+    preload: &'a BTreeSet<String>,
+    preload_enabled: bool,
+}
+
+impl SiteSettings {
+    pub fn all(&self) -> impl Iterator<Item = Site> + '_ {
+        Site::all()
+            .into_iter()
+            .chain(self.custom.iter().map(|site| Site::Custom(site.id)))
+    }
+
+    pub fn custom_site(&self, site: Site) -> Option<&CustomSite> {
+        let Site::Custom(id) = site else { return None };
+        self.custom.iter().find(|site| site.id == id)
+    }
+
+    pub fn locate(&self, url: &Url) -> Option<Site> {
+        site_for_url(url).or_else(|| {
+            self.custom
+                .iter()
+                .find(|site| site.url.origin() == url.origin())
+                .map(|site| Site::Custom(site.id))
+        })
+    }
+
+    pub fn contains(&self, site: Site) -> bool {
+        !matches!(site, Site::Custom(_)) || self.custom_site(site).is_some()
+    }
+
+    pub fn home(&self, site: Site) -> Url {
+        self.custom_site(site)
+            .map(|custom| custom.url.clone())
+            .unwrap_or_else(|| site.home_url().parse().expect("valid site URL"))
+    }
+
+    pub fn title(&self, site: Site) -> String {
+        self.custom_site(site)
+            .map(|custom| custom.title.clone())
+            .unwrap_or_else(|| site.title().to_owned())
+    }
+
+    pub fn toolbar_options(&self) -> String {
+        let options: Vec<_> = self
+            .all()
+            .map(|site| serde_json::json!({"title": self.title(site), "url": self.home(site)}))
+            .collect();
+        serde_json::to_string(&options).expect("serializable site options")
+    }
+
+    pub fn from_saved(value: Option<&serde_json::Value>) -> Self {
+        let Some(value) = value else {
+            return Self::default();
+        };
+        let mut settings: Self = serde_json::from_value(value.clone()).unwrap_or_default();
+        let mut ids = BTreeSet::new();
+        let mut origins = BTreeSet::new();
+        settings.custom.retain(|site| {
+            valid_url(&site.url)
+                && !site.title.trim().is_empty()
+                && ids.insert(site.id)
+                && origins.insert(site.url.origin().ascii_serialization())
+        });
+        settings.next_id = settings
+            .custom
+            .iter()
+            .fold(settings.next_id, |last, site| last.max(site.id));
+        settings
+    }
+
+    fn configure(
+        &self,
+        input: Vec<SiteInput>,
+        preload: BTreeSet<String>,
+        enabled: bool,
+    ) -> Result<Self, String> {
+        let mut updated = Self {
+            next_id: self.next_id,
+            preload_enabled: enabled,
+            ..Self::default()
+        };
+        let mut origins = BTreeSet::new();
+        for row in input {
+            let title = row.title.trim().to_owned();
+            if title.is_empty() {
+                return Err("请输入站点名称。".into());
+            }
+            let url: Url = row
+                .url
+                .trim()
+                .parse()
+                .map_err(|_| "请输入完整的 HTTPS 或 HTTP 网址。")?;
+            if !valid_url(&url) {
+                return Err("请输入有效的非内置站点网址，且网址不能包含登录凭据。".into());
+            }
+            if !origins.insert(url.origin().ascii_serialization()) {
+                return Err("同一网站来源只能添加一次。".into());
+            }
+            let existing = row.id.and_then(|id| self.custom_site(Site::Custom(id)));
+            let id = if let Some(existing) = existing.filter(|old| old.url.origin() == url.origin())
+            {
+                existing.id
+            } else {
+                updated.next_id = updated.next_id.checked_add(1).ok_or("无法分配站点编号。")?;
+                updated.next_id
+            };
+            if row.preload {
+                updated.preload.insert(Site::Custom(id).persist_key());
+            }
+            updated.custom.push(CustomSite { id, title, url });
+        }
+        updated.preload.extend(
+            Site::all()
+                .map(Site::persist_key)
+                .into_iter()
+                .filter(|key| preload.contains(key)),
+        );
+        Ok(updated)
+    }
+}
+
+fn valid_url(url: &Url) -> bool {
+    let safe_host = url.host_str().is_some_and(|host| {
+        host.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'[' | b']' | b':')
+        })
+    });
+    matches!(url.scheme(), "https" | "http")
+        && safe_host
+        && url.username().is_empty()
+        && url.password().is_none()
+        && site_for_url(url).is_none()
+}
+
+pub(super) fn all(app: &AppHandle) -> Vec<Site> {
+    app.state::<SharedState>()
+        .lock()
+        .unwrap()
+        .sites
+        .all()
+        .collect()
+}
+
+pub(super) fn locate(app: &AppHandle, url: &Url) -> Option<Site> {
+    app.state::<SharedState>().lock().unwrap().sites.locate(url)
+}
+
+pub(super) fn home(app: &AppHandle, site: Site) -> Url {
+    app.state::<SharedState>().lock().unwrap().sites.home(site)
+}
+
+pub(super) fn title(app: &AppHandle, site: Site) -> String {
+    app.state::<SharedState>().lock().unwrap().sites.title(site)
+}
+
+pub(super) fn allow_toolbar(app: &AppHandle, custom: &CustomSite) -> tauri::Result<()> {
+    let label = Site::Custom(custom.id).label();
+    app.add_capability(serde_json::json!({
+        "identifier": label,
+        "local": false,
+        "windows": [label],
+        "remote": {"urls": [format!("{}/*", custom.url.origin().ascii_serialization())]},
+        "permissions": ["allow-navigate-history", "allow-set-theme-mode", "allow-report-page-theme", "allow-report-site-url"]
+    }).to_string())
+}
+
+pub(super) fn show(app: &AppHandle) -> tauri::Result<()> {
+    if let Some(window) = app.get_webview_window(LABEL) {
+        window.unminimize()?;
+        window.show()?;
+        return window.set_focus();
+    }
+    WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("site-settings.html".into()))
+        .title("站点设置")
+        .inner_size(760.0, 580.0)
+        .min_inner_size(520.0, 420.0)
+        .build()?;
+    Ok(())
+}
+
+#[tauri::command]
+pub(super) fn get_site_settings(app: AppHandle) -> serde_json::Value {
+    let state = app.state::<SharedState>();
+    let state = state.lock().unwrap();
+    serde_json::to_value(view(&state)).expect("serializable site settings")
+}
+
+fn view(state: &AppState) -> SiteSettingsView<'_> {
+    SiteSettingsView {
+        custom: &state.sites.custom,
+        built_in: Site::all()
+            .into_iter()
+            .map(|site| (site.persist_key(), site.title()))
+            .collect(),
+        preload: &state.sites.preload,
+        preload_enabled: state.sites.preload_enabled,
+    }
+}
+
+#[tauri::command]
+pub(super) async fn save_site_settings(
+    app: AppHandle,
+    custom: Vec<SiteInput>,
+    preload: BTreeSet<String>,
+    preload_enabled: bool,
+) -> Result<serde_json::Value, String> {
+    let ui = app.clone();
+    let (send, receive) = tokio::sync::oneshot::channel();
+    app.run_on_main_thread(move || {
+        let _ = send.send(apply_site_settings(ui, custom, preload, preload_enabled));
+    })
+    .map_err(|error| error.to_string())?;
+    receive
+        .await
+        .map_err(|_| "站点设置窗口未响应。".to_owned())?
+}
+
+fn apply_site_settings(
+    app: AppHandle,
+    custom: Vec<SiteInput>,
+    preload: BTreeSet<String>,
+    preload_enabled: bool,
+) -> Result<serde_json::Value, String> {
+    if !app.state::<crate::SettingsWriter>().available() {
+        return Err("设置文件当前无法保存，请先检查应用数据目录。".into());
+    }
+    let shared = app.state::<SharedState>();
+    let (updated, added, removed, active, mode) = {
+        let mut state = shared.lock().unwrap();
+        let updated = state.sites.configure(custom, preload, preload_enabled)?;
+        let added: Vec<_> = updated
+            .custom
+            .iter()
+            .filter(|item| state.sites.custom_site(Site::Custom(item.id)).is_none())
+            .cloned()
+            .collect();
+        let removed: Vec<_> = state
+            .sites
+            .all()
+            .filter(|&site| !updated.contains(site))
+            .collect();
+        // Runtime permissions survive for the process lifetime. A failed edit
+        // must never make an already granted window label reusable.
+        state.sites.next_id = updated.next_id;
+        (updated, added, removed, state.active, state.theme_mode)
+    };
+    for item in &added {
+        allow_toolbar(&app, item).map_err(|error| error.to_string())?;
+    }
+    let active = if removed.contains(&active) {
+        crate::reveal_site_window(&app, Site::LinuxDo, None).map_err(|error| error.to_string())?;
+        if let Some(window) = app.get_webview_window(LABEL) {
+            let _ = window.set_focus();
+        }
+        Site::LinuxDo
+    } else {
+        active
+    };
+    {
+        let mut state = shared.lock().unwrap();
+        state.sites = updated;
+        for site in &removed {
+            state.site_urls.remove(site);
+            state.scroll_positions.remove(site);
+            state.reading_revisions.remove(site);
+            state.dark_pages.remove(site);
+            state.preloading.remove(site);
+        }
+        crate::save_settings(&app, &mut state)?;
+    }
+    for site in removed {
+        if let Some(window) = app.get_webview_window(&site.label()) {
+            let _ = window.destroy();
+        }
+    }
+    crate::build_app_menu(&app, active, mode).map_err(|error| error.to_string())?;
+    crate::refresh_site_options(&app);
+    Ok(get_site_settings(app))
+}
+
+pub(super) fn preload(app: &AppHandle) {
+    let app = app.clone();
+    let sites: Vec<_> = {
+        let shared = app.state::<SharedState>();
+        let state = shared.lock().unwrap();
+        if !state.sites.preload_enabled {
+            return;
+        }
+        state
+            .sites
+            .all()
+            .filter(|&site| {
+                state.active != site && state.sites.preload.contains(&site.persist_key())
+            })
+            .collect()
+    };
+    tauri::async_runtime::spawn(async move {
+        for site in sites {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let ui = app.clone();
+            let (ready, wait) = tokio::sync::oneshot::channel();
+            if app
+                .run_on_main_thread(move || {
+                    if crate::EXIT_CAPTURE.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                        let enabled = {
+                            let shared = ui.state::<SharedState>();
+                            let state = shared.lock().unwrap();
+                            state.sites.contains(site)
+                                && state.sites.preload_enabled
+                                && state.sites.preload.contains(&site.persist_key())
+                        };
+                        if enabled && ui.get_webview_window(&site.label()).is_none() {
+                            ui.state::<SharedState>()
+                                .lock()
+                                .unwrap()
+                                .preloading
+                                .insert(site);
+                            let url =
+                                crate::resume_url(&ui, site).unwrap_or_else(|| home(&ui, site));
+                            match crate::build_site_window(
+                                &ui,
+                                site,
+                                url,
+                                crate::visible_window_origin(&ui),
+                                true,
+                            ) {
+                                Ok(_) => crate::log_site_window_count(&ui),
+                                Err(error) => {
+                                    ui.state::<SharedState>()
+                                        .lock()
+                                        .unwrap()
+                                        .preloading
+                                        .remove(&site);
+                                    eprintln!("Could not preload site: {error}");
+                                }
+                            }
+                        }
+                    }
+                    let _ = ready.send(());
+                })
+                .is_err()
+                || wait.await.is_err()
+            {
+                break;
+            }
+        }
+    });
+}
+
+pub(super) fn show_storage_warning(app: &AppHandle, warning: Option<&str>) {
+    if let Some(window) = app.get_webview_window(LABEL) {
+        let message = serde_json::to_string(&warning).unwrap();
+        let _ = window.eval(format!("window.showStorageWarning?.({message})"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input(id: Option<u64>, url: &str) -> SiteInput {
+        SiteInput {
+            id,
+            title: "论坛".into(),
+            url: url.into(),
+            preload: true,
+        }
+    }
+
+    #[test]
+    fn persists_custom_origin_and_preload_choice_with_reading_position() {
+        let sites = SiteSettings::default()
+            .configure(
+                vec![input(None, "https://example.org/forum")],
+                BTreeSet::new(),
+                true,
+            )
+            .unwrap();
+        let id = sites.custom[0].id;
+        let key = Site::Custom(id).persist_key();
+        let saved = serde_json::json!({
+            "sites": sites, "active": key,
+            "site_urls": { (key.clone()): "https://example.org/forum/topic" },
+            "scroll_positions": { (key.clone()): 480 }
+        });
+        let state = crate::settings::settings_from_json(&saved);
+        assert_eq!(state.active, Site::Custom(id));
+        assert_eq!(state.scroll_positions[&state.active], 480);
+        assert!(state.sites.preload_enabled && state.sites.preload.contains(&key));
+        assert!(state
+            .sites
+            .locate(&"https://other.example.org/forum".parse().unwrap())
+            .is_none());
+        let round_trip = crate::settings::decode_settings(Ok(crate::settings::settings_json(
+            &state,
+        )
+        .into_bytes()))
+        .unwrap();
+        assert_eq!(round_trip.active, state.active);
+    }
+
+    #[test]
+    fn editing_an_origin_allocates_a_fresh_window_and_rejects_ambiguous_urls() {
+        let initial = SiteSettings::default()
+            .configure(
+                vec![input(None, "https://one.example.org")],
+                BTreeSet::new(),
+                false,
+            )
+            .unwrap();
+        let id = initial.custom[0].id;
+        let edit = |url| initial.configure(vec![input(Some(id), url)], BTreeSet::new(), false);
+        assert_eq!(
+            edit("https://one.example.org/forum").unwrap().custom[0].id,
+            id
+        );
+        assert_ne!(edit("https://two.example.org").unwrap().custom[0].id, id);
+        assert!(edit("https://linux.do").is_err());
+        assert!(edit("https://*.example.org").is_err());
+        assert!(edit("https://alice:secret@example.org").is_err());
+        assert!(edit("file:///tmp/index.html").is_err());
+        assert!(initial
+            .configure(
+                vec![
+                    input(None, "https://example.org/a"),
+                    input(None, "https://example.org/b")
+                ],
+                BTreeSet::new(),
+                false
+            )
+            .is_err());
+    }
+}

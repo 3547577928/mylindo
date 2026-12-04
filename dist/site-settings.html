@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>站点设置</title>
+  <style>
+    :root { color-scheme: light dark; font: 15px/1.5 system-ui, sans-serif; }
+    body { max-width: 760px; margin: 0 auto; padding: 24px; color: CanvasText; background: Canvas; }
+    h1 { margin: 0 0 20px; font-size: 24px; }
+    h2 { font-size: 17px; margin: 0 0 10px; }
+    section { padding: 16px 0; border-block-start: 1px solid #8885; }
+    p { margin: 6px 0 14px; color: color-mix(in srgb, CanvasText 77%, Canvas); }
+    input, button { font: inherit; color: inherit; }
+    input:not([type=checkbox]), button { border: 1px solid #8888; border-radius: 6px; padding: 6px 10px; background: Canvas; }
+    button { cursor: pointer; }
+    button[type=submit] { background: #265cae; border-color: #265cae; color: white; }
+    .checks { display: flex; flex-wrap: wrap; gap: 6px 16px; }
+    .row { display: grid; grid-template-columns: minmax(75px, 1fr) minmax(100px, 2fr) auto auto; align-items: end; gap: 8px; margin-bottom: 10px; }
+    .row label { display: grid; gap: 3px; }
+    .row input { min-width: 0; }
+    .row .check { display: block; padding: 7px 0; white-space: nowrap; }
+    footer { margin-top: 10px; display: flex; align-items: center; gap: 12px; }
+    #status { margin: 0; }
+  </style>
+  <script src="site-settings.js" defer></script>
+</head>
+<body>
+  <h1>站点设置</h1>
+  <form id="settings">
+    <fieldset id="fields" disabled style="border:0;padding:0;margin:0;min-width:0">
+      <section>
+        <h2>预加载</h2>
+        <label><input type="checkbox" id="enabled"> 启用预加载</label>
+        <p>下次启动后，应用会在后台逐个打开勾选的站点，缩短首次切换的等待时间。预加载会占用额外内存并产生网络请求。</p>
+        <div id="built-in" class="checks"></div>
+      </section>
+      <section>
+        <h2>自定义站点</h2>
+        <div id="custom"></div>
+        <button id="add" type="button">添加站点</button>
+      </section>
+      <footer>
+        <button type="submit">保存设置</button>
+        <p id="status" role="status"></p>
+      </footer>
+      <p id="storage-warning" role="status" hidden></p>
+    </fieldset>
+  </form>
+</body>
+</html>

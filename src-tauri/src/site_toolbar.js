@@ -66,8 +66,7 @@
     document.documentElement?.toggleAttribute('data-linuxdo-desktop-dark', dark);
     if (host) {
       host.toggleAttribute('data-compact', window.__linuxdo_desktop_toolbar_compact);
-      host.style.setProperty('display',
-        window.__linuxdo_desktop_toolbar_hidden ? 'none' : 'block', 'important');
+      host.toggleAttribute('data-hidden', Boolean(window.__linuxdo_desktop_toolbar_hidden));
     }
   };
   // Sites can change their own palette without changing the OS preference.
@@ -126,11 +125,7 @@
     // Anchored to the bottom so the sites' own top navigation bars stay
     // visible and clickable; both child pills position within this host.
     host.style.cssText = 'position:fixed !important;bottom:16px !important;left:0 !important;right:0 !important;height:46px !important;z-index:2147483647 !important;pointer-events:none !important;visibility:visible !important;opacity:1 !important;';
-    if (window.__linuxdo_desktop_toolbar_hidden) {
-      host.style.setProperty('display', 'none', 'important');
-    } else {
-      host.style.setProperty('display', 'block', 'important');
-    }
+    host.style.setProperty('display', 'block', 'important');
     host.tabIndex = -1;
     const shadow = host.attachShadow({ mode: 'closed' });
     shadow.innerHTML = `
@@ -261,6 +256,15 @@
           font: 20px/1 -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
         }
         button:hover { background: var(--hover-fill); }
+        button:disabled { opacity: .4; cursor: default; background: transparent; }
+        :host([data-hidden]) .bar { display: none; }
+        #notice {
+          position: absolute; right: 20px; bottom: 56px; max-width: min(36rem, 85vw);
+          padding: 8px 12px; border-radius: 8px; border: 1px solid var(--glass-border);
+          background: var(--surface); color: var(--fg, CanvasText); font: 13px system-ui, sans-serif;
+        }
+        #notice[hidden] { display: none; }
+        #notice button { pointer-events: auto; margin-left: 8px; }
         button:active { background: var(--active-fill); }
         button:focus-visible { outline: 2px solid #3274d9; outline-offset: 1px; }
         select {
@@ -279,6 +283,11 @@
         select:focus-visible { outline: 2px solid #3274d9; outline-offset: 1px; }
         svg { width: 20px; height: 20px; display: block; }
       </style>
+      <div id="notice" hidden>
+        <span id="notice-text" role="status"></span>
+        <button id="retry-load" type="button" hidden>重试</button>
+        <button id="open-site-home" type="button" hidden>站点首页</button>
+      </div>
       <div class="bar">
         <div class="spacer" aria-hidden="true"></div>
         <div class="address">
@@ -297,12 +306,6 @@
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 8.5A7.5 7.5 0 1 0 20 13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M19 4.5v4h-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
             </button>
             <select id="site" aria-label="选择站点" title="选择站点">
-              <option value="" disabled hidden>选择站点</option>
-              <option value="https://linux.do/">LinuxDo</option>
-              <option value="https://juejin.cn/">稀土掘金</option>
-              <option value="https://v2ex.com/">V2EX</option>
-              <option value="https://www.nodeseek.com/">NodeSeek</option>
-              <option value="https://segmentfault.com/">思否</option>
             </select>
             <select id="theme" aria-label="主题模式" title="主题模式">
               <option value="system">跟随系统</option>
@@ -317,12 +320,60 @@
     const stop = (event) => event.stopPropagation();
     const back = shadow.getElementById('back');
     const forward = shadow.getElementById('forward');
+    const notice = shadow.getElementById('notice');
+    const noticeText = shadow.getElementById('notice-text');
+    const retryLoad = shadow.getElementById('retry-load');
+    const openHome = shadow.getElementById('open-site-home');
+    retryLoad.addEventListener('click', () => window.location.reload());
+    openHome.addEventListener('click', () => window.location.assign(window.__linuxdo_desktop_site));
+    const messages = new Map();
+    let noticeTimer;
+    window.__linuxdo_desktop_notice = (kind, message) => {
+      if (message) messages.set(kind, message);
+      else messages.delete(kind);
+      noticeText.textContent = [...messages.values()].join(' ');
+      notice.hidden = messages.size === 0;
+      retryLoad.hidden = !messages.has('load');
+      openHome.hidden = retryLoad.hidden;
+      if (kind === 'saved') {
+        clearTimeout(noticeTimer);
+        if (message) noticeTimer = setTimeout(() => window.__linuxdo_desktop_notice('saved', null), 2200);
+      }
+    };
+    window.__linuxdo_desktop_history_controls = (canBack, canForward) => {
+      back.disabled = !canBack;
+      forward.disabled = !canForward;
+    };
+    const navigation = window.__linuxdo_desktop_native_history ? undefined : window.navigation;
+    const syncBrowserHistory = () => {
+      if (navigation) window.__linuxdo_desktop_history_controls(navigation.canGoBack, navigation.canGoForward);
+    };
+    navigation?.addEventListener('currententrychange', syncBrowserHistory);
+    syncBrowserHistory();
     const refresh = shadow.getElementById('refresh');
     const site = shadow.getElementById('site');
     theme = shadow.getElementById('theme');
     theme.hidden = !window.__linuxdo_desktop_site_page;
     const address = shadow.getElementById('address');
     let selectedSite = '';
+    window.__linuxdo_desktop_refresh_sites = () => {
+      const placeholder = document.createElement('option');
+      placeholder.value = '';
+      placeholder.textContent = '选择站点';
+      placeholder.disabled = true;
+      placeholder.hidden = true;
+      site.replaceChildren(placeholder);
+      for (const { url, title } of window.__linuxdo_desktop_site_options ?? []) {
+        const option = document.createElement('option');
+        option.value = url;
+        option.textContent = title;
+        site.append(option);
+      }
+      selectedSite = window.__linuxdo_desktop_site_page ? window.__linuxdo_desktop_site : '';
+      site.value = selectedSite;
+    };
+    window.__linuxdo_desktop_refresh_sites();
+
     let observedUrl = '';
     let scrollTimer;
     let pendingScroll;
@@ -422,12 +473,19 @@
       queuePageTheme(pendingThemeReport !== undefined);
     });
     const updateAddress = (event) => {
+      syncBrowserHistory();
       address.value = window.location.href;
       address.title = window.location.href;
       selectedSite = window.__linuxdo_desktop_site_page ? window.__linuxdo_desktop_site : '';
       site.value = selectedSite;
       const restored = event?.type === 'pageshow' && event.persisted;
       reportUrl(restored);
+      // History can gain or lose entries even when the address stays the same.
+      if (window.__linuxdo_desktop_site_page) {
+        Promise.resolve().then(() => invoke('refresh_site_controls', { restored })).catch((error) => {
+          console.warn('Could not refresh site controls:', error);
+        });
+      }
       queuePageTheme();
     };
     updateAddress();

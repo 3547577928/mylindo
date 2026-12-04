@@ -13,13 +13,23 @@ function createHarness() {
   let now = 0;
   const scrollResponses = new Map();
   const themeReports = [];
+  const controlRefreshes = [];
   let failNextTheme = false;
-  function newPage(path, initialOffset) {
+  function newPage(path, initialOffset, { navigation, nativeHistory } = {}) {
     const window = new EventTarget();
     const document = new EventTarget();
     const location = { href: 'https://linux.do/' + path };
+    const controls = new Map();
     const makeElement = () => Object.assign(new EventTarget(), {
-      dataset: {}, append() {}, attachShadow: () => ({ getElementById: makeElement }),
+      dataset: {}, children: [],
+      append(...children) { this.children.push(...children); },
+      replaceChildren(...children) { this.children = children; },
+      attachShadow: () => ({
+        getElementById(id) {
+          if (!controls.has(id)) controls.set(id, makeElement());
+          return controls.get(id);
+        },
+      }),
       toggleAttribute() {}, style: { setProperty() {} },
     });
     Object.assign(document, {
@@ -30,15 +40,17 @@ function createHarness() {
     const resizeObservers = new Set();
     const fire = (type, fields = {}) => window.dispatchEvent(Object.assign(new Event(type), fields));
     Object.assign(window, {
-      location, top: window, scrollY: 0, matchMedia: () => new EventTarget(),
+      location, top: window, scrollY: 0, navigation, matchMedia: () => new EventTarget(),
       history: {
         pushState(_state, _title, url) { location.href = url; },
         replaceState(_state, _title, url) { location.href = url; },
       },
       __linuxdo_desktop_site_page: true,
+      __linuxdo_desktop_native_history: nativeHistory,
       __linuxdo_desktop_initial_scroll_url: initialOffset === undefined ? undefined : location.href,
       __TAURI_INTERNALS__: {
-        async invoke(command, { url, scrollY, revision, dark }) {
+        async invoke(command, { url, scrollY, revision, dark } = {}) {
+          if (command === 'refresh_site_controls') controlRefreshes.push(location.href);
           if (command === 'report_page_theme') {
             themeReports.push(dark);
             if (failNextTheme) {
@@ -75,7 +87,7 @@ function createHarness() {
       },
     });
     return {
-      fire, location, window, document,
+      fire, location, window, document, controls,
       advanceClock(ms) { now += ms; },
       resize() { for (const callback of resizeObservers) callback(); },
       async flush() {
@@ -92,6 +104,7 @@ function createHarness() {
     reports,
     scrollResponses,
     themeReports,
+    controlRefreshes,
     rejectNextUrl() { failNextUrl = true; },
     rejectNextTheme() { failNextTheme = true; },
   };
@@ -122,6 +135,65 @@ test('cached back and forward save the restored URL and scroll position', async 
   topic.fire('pageshow', { persisted: true });
   await topic.flush();
   assert.deepEqual(harness.saved, { url: topic.location.href, y: 1000 });
+});
+
+test('history controls reflect browser entries and native history updates', () => {
+  const navigation = Object.assign(new EventTarget(), { canGoBack: false, canGoForward: false });
+  const { controls, window } = createHarness().newPage('latest', undefined, { navigation });
+  assert.equal(controls.get('back').disabled, true);
+  assert.equal(controls.get('forward').disabled, true);
+  navigation.canGoBack = true;
+  navigation.dispatchEvent(new Event('currententrychange'));
+  assert.equal(controls.get('back').disabled, false);
+  window.__linuxdo_desktop_history_controls(false, true);
+  assert.equal(controls.get('back').disabled, true);
+  assert.equal(controls.get('forward').disabled, false);
+});
+
+test('same-URL history changes refresh native controls without saving another URL', async () => {
+  const harness = createHarness();
+  const page = harness.newPage('latest', undefined, { nativeHistory: true });
+  await page.flush();
+  assert.equal(harness.controlRefreshes.length, 1);
+  const { href } = page.location;
+  page.window.history.pushState({ page: 2 }, '', href);
+  await page.flush();
+  page.fire('popstate', { state: { page: 1 } });
+  await page.flush();
+  assert.deepEqual(harness.controlRefreshes, [href, href, href]);
+  assert.deepEqual(harness.reports, [{ url: href, scrollY: undefined }]);
+});
+
+test('site selector reflects saved custom site changes on an existing page', () => {
+  const page = createHarness().newPage('latest');
+  const select = page.controls.get('site');
+  page.window.__linuxdo_desktop_site = 'https://linux.do/';
+  const linuxdo = { title: 'LinuxDo', url: 'https://linux.do/' };
+  const custom = { title: '自定义论坛', url: 'https://forum.example.org/start' };
+  page.window.__linuxdo_desktop_site_options = [linuxdo, custom];
+  page.window.__linuxdo_desktop_refresh_sites();
+  assert.deepEqual(select.children.map(option => option.value), ['', linuxdo.url, custom.url]);
+  assert.equal(select.value, linuxdo.url);
+  page.window.__linuxdo_desktop_site_options = [linuxdo];
+  page.window.__linuxdo_desktop_refresh_sites();
+  assert.deepEqual(select.children.map(option => option.value), ['', linuxdo.url]);
+});
+
+test('save confirmation expires independently of settings and recovery notices', async () => {
+  const page = createHarness().newPage('latest');
+  const notify = page.window.__linuxdo_desktop_notice;
+  notify('settings', '设置保存失败');
+  notify('saved', '已添加到稍后读');
+  assert.match(page.controls.get('notice-text').textContent, /已添加到稍后读/);
+  await page.flush();
+  assert.equal(page.controls.get('notice-text').textContent, '设置保存失败');
+  notify('load', '加载超时');
+  assert.equal(page.controls.get('retry-load').hidden, false);
+  notify('load', null);
+  assert.equal(page.controls.get('retry-load').hidden, true);
+  assert.equal(page.controls.get('notice').hidden, false);
+  notify('settings', null);
+  assert.equal(page.controls.get('notice').hidden, true);
 });
 
 test('same-document URL updates preserve the offset without another scroll event', async () => {

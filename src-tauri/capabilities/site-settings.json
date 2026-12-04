@@ -1,0 +1,6 @@
+{
+  "identifier": "site-settings",
+  "description": "Manage sites and preloading from the packaged settings window",
+  "windows": ["site-settings"],
+  "permissions": ["allow-site-settings"]
+}

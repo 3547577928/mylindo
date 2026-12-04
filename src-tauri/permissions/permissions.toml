@@ -1,7 +1,7 @@
 [[permission]]
 identifier = "allow-navigate-history"
-description = "Allows the toolbar to move one entry in its own WebView history."
-commands.allow = ["navigate_history"]
+description = "Allows the toolbar to move one entry in its own WebView history and refresh its navigation controls."
+commands.allow = ["navigate_history", "refresh_site_controls"]
 
 [[permission]]
 identifier = "allow-report-site-url"
@@ -22,3 +22,8 @@ commands.allow = ["report_page_theme"]
 identifier = "allow-reading-list"
 description = "Allows the local reading list window to manage saved pages."
 commands.allow = ["list_entries", "update_entry", "open_entry"]
+
+[[permission]]
+identifier = "allow-site-settings"
+description = "Allows the local settings window to manage sites and preloading."
+commands.allow = ["get_site_settings", "save_site_settings"]

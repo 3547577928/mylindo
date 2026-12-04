@@ -16,8 +16,6 @@ use objc2_app_kit::{
 #[cfg(target_os = "macos")]
 use objc2_foundation::{NSNotification, NSNotificationCenter, NSOperationQueue};
 #[cfg(target_os = "macos")]
-use objc2_web_kit::WKWebView;
-#[cfg(target_os = "macos")]
 use std::ptr::NonNull;
 use tauri::{
     menu::{CheckMenuItem, MenuBuilder, MenuItem, SubmenuBuilder},
@@ -27,90 +25,19 @@ use tauri::{
     WebviewWindow, WindowEvent, Wry,
 };
 
+mod navigation;
 mod reading_list;
+mod settings;
 mod settings_writer;
+mod site;
+mod site_settings;
 
+use navigation::{step_history, sync_history_controls, LoadWatch};
+use settings::{
+    decode_settings, lock_app_data, record_reading_snapshot, settings_from_json, settings_path,
+};
 use settings_writer::SettingsWriter;
-
-// Windows are created on first use and kept alive for the session.
-const LINUXDO_URL: &str = "https://linux.do/";
-const JUEJIN_URL: &str = "https://juejin.cn/";
-const V2EX_URL: &str = "https://v2ex.com/";
-const NODESEEK_URL: &str = "https://www.nodeseek.com/";
-const SEGMENTFAULT_URL: &str = "https://segmentfault.com/";
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-enum Site {
-    LinuxDo,
-    Juejin,
-    V2ex,
-    NodeSeek,
-    SegmentFault,
-}
-
-impl Site {
-    fn all() -> [Site; 5] {
-        [
-            Site::LinuxDo,
-            Site::Juejin,
-            Site::V2ex,
-            Site::NodeSeek,
-            Site::SegmentFault,
-        ]
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Site::LinuxDo => "main",
-            Site::Juejin => "juejin",
-            Site::V2ex => "v2ex",
-            Site::NodeSeek => "nodeseek",
-            Site::SegmentFault => "segmentfault",
-        }
-    }
-
-    fn title(self) -> &'static str {
-        match self {
-            Site::LinuxDo => "LinuxDo",
-            Site::Juejin => "稀土掘金",
-            Site::V2ex => "V2EX",
-            Site::NodeSeek => "NodeSeek",
-            Site::SegmentFault => "思否",
-        }
-    }
-
-    fn home_url(self) -> &'static str {
-        match self {
-            Site::LinuxDo => LINUXDO_URL,
-            Site::Juejin => JUEJIN_URL,
-            Site::V2ex => V2EX_URL,
-            Site::NodeSeek => NODESEEK_URL,
-            Site::SegmentFault => SEGMENTFAULT_URL,
-        }
-    }
-
-    /// Key used in settings.json; matches the pre-multi-site values so old
-    /// settings files keep working.
-    fn persist_key(self) -> &'static str {
-        match self {
-            Site::LinuxDo => "linuxdo",
-            Site::Juejin => "juejin",
-            Site::V2ex => "v2ex",
-            Site::NodeSeek => "nodeseek",
-            Site::SegmentFault => "segmentfault",
-        }
-    }
-
-    fn from_persisted(key: &str) -> Option<Site> {
-        Site::all()
-            .into_iter()
-            .find(|site| site.persist_key() == key)
-    }
-
-    fn from_label(label: &str) -> Option<Site> {
-        Site::all().into_iter().find(|site| site.label() == label)
-    }
-}
+use site::Site;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ThemeMode {
@@ -153,22 +80,10 @@ impl ThemeMode {
     }
 }
 
-fn site_for_url(url: &Url) -> Option<Site> {
-    if url.scheme() != "https" {
-        return None;
-    }
-    match url.host_str()? {
-        "linux.do" | "www.linux.do" => Some(Site::LinuxDo),
-        "juejin.cn" | "www.juejin.cn" => Some(Site::Juejin),
-        "v2ex.com" | "www.v2ex.com" => Some(Site::V2ex),
-        "nodeseek.com" | "www.nodeseek.com" => Some(Site::NodeSeek),
-        "segmentfault.com" | "www.segmentfault.com" => Some(Site::SegmentFault),
-        _ => None,
-    }
-}
-
 /// State shared between the window event handlers and the menu handlers.
 struct AppState {
+    sites: site_settings::SiteSettings,
+    preloading: std::collections::BTreeSet<Site>,
     /// Most recently focused site window; used by menu commands that act on
     /// "the" page (reload, back, open in browser). Site windows never both
     /// have focus, so this stays in sync with what the user sees.
@@ -186,6 +101,7 @@ struct AppState {
     scroll_positions: std::collections::BTreeMap<Site, u32>,
     reading_revisions: std::collections::BTreeMap<Site, u64>,
     settings_dirty: bool,
+    settings_warning: Option<&'static str>,
 }
 
 type SharedState = Arc<Mutex<AppState>>;
@@ -198,16 +114,16 @@ struct MenuState {
 }
 
 fn sync_theme_menu(app: &AppHandle, mode: ThemeMode) {
-    if let Some(menu) = app.try_state::<MenuState>() {
-        for (item_mode, item) in &menu.theme_items {
+    if let Some(menu) = app.try_state::<Mutex<MenuState>>() {
+        for (item_mode, item) in &menu.lock().unwrap().theme_items {
             let _ = item.set_checked(*item_mode == mode);
         }
     }
 }
 
 fn sync_site_menu(app: &AppHandle, active: Site) {
-    if let Some(menu) = app.try_state::<MenuState>() {
-        for (site, item) in &menu.site_items {
+    if let Some(menu) = app.try_state::<Mutex<MenuState>>() {
+        for (site, item) in &menu.lock().unwrap().site_items {
             let _ = item.set_checked(*site == active);
         }
     }
@@ -227,9 +143,9 @@ struct WindowOrigin {
 }
 
 fn visible_window_origin(app: &AppHandle) -> Option<WindowOrigin> {
-    let outgoing = Site::all()
+    let outgoing = site_settings::all(app)
         .into_iter()
-        .filter_map(|site| app.get_webview_window(site.label()))
+        .filter_map(|site| app.get_webview_window(&site.label()))
         .find(|window| window.is_visible().unwrap_or(false))?;
     let scale = outgoing.scale_factor().ok()?;
     let size = outgoing.inner_size().ok()?.to_logical::<f64>(scale);
@@ -249,7 +165,8 @@ fn build_site_window(
     restore_reading: bool,
 ) -> tauri::Result<WebviewWindow> {
     let navigation_app = app.clone();
-    let navigation_label = site.label().to_owned();
+    let label = site.label();
+    let title = site_settings::title(app, site);
     let (theme_mode, show_toolbar, compact, scroll_y) = app
         .try_state::<SharedState>()
         .map(|state| {
@@ -269,12 +186,13 @@ fn build_site_window(
         .unwrap_or((ThemeMode::System, true, false, 0));
     let initial_url = url.clone();
     let restore_pending = AtomicBool::new(scroll_y > 0);
-    let mut builder = WebviewWindowBuilder::new(app, site.label(), WebviewUrl::External(url))
-        .title(site.title())
+    let mut builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(url))
+        .title(title.clone())
         .inner_size(1280.0, 820.0)
         .min_inner_size(900.0, 600.0)
         .resizable(true)
         .accept_first_mouse(true)
+        .focused(false)
         .visible(false);
     builder = builder.background_color(window_background(theme_mode == ThemeMode::Dark));
     // New windows inherit the visible window's geometry at construction:
@@ -291,38 +209,58 @@ fn build_site_window(
         }
         None => builder = builder.center(),
     }
-    let home = Url::parse(site.home_url()).expect("valid site URL");
-    let mut alias = home.clone();
-    let host = home.host_str().expect("site host");
-    let alias_host = host
-        .strip_prefix("www.")
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("www.{host}"));
-    alias.set_host(Some(&alias_host)).expect("valid alias");
+    let (site_url, origins, site_options) = {
+        let shared = app.state::<SharedState>();
+        let state = shared.lock().unwrap();
+        let home = state.sites.home(site);
+        let origins = if matches!(site, Site::Custom(_)) {
+            vec![home.origin().ascii_serialization()]
+        } else {
+            site.origins().to_vec()
+        };
+        (
+            serde_json::to_string(home.as_str()).unwrap(),
+            serde_json::to_string(&origins).unwrap(),
+            state.sites.toolbar_options(),
+        )
+    };
     let mode = theme_mode.persist_key();
     let scroll_restore_url = serde_json::to_string(&(scroll_y > 0).then(|| initial_url.as_str()))
         .expect("serializable scroll restore URL");
     let toolbar_script = format!(
-        "window.__linuxdo_desktop_site = '{}';\n\
-         window.__linuxdo_desktop_site_page = ['{}', '{}'].includes(location.origin);\n\
+        "window.__linuxdo_desktop_site = {site_url};\n\
+         window.__linuxdo_desktop_site_page = {origins}.includes(location.origin);\n\
+         window.__linuxdo_desktop_site_options = {site_options};\n\
          window.__linuxdo_desktop_theme = '{mode}';\n\
          window.__linuxdo_desktop_toolbar_hidden = {};\n\
          window.__linuxdo_desktop_toolbar_compact = {compact};\n\
+         window.__linuxdo_desktop_native_history = {};\n\
          window.__linuxdo_desktop_initial_scroll_url = {scroll_restore_url};\n{TOOLBAR_SCRIPT}",
-        site.home_url(),
-        home.origin().ascii_serialization(),
-        alias.origin().ascii_serialization(),
-        !show_toolbar
+        !show_toolbar,
+        cfg!(target_os = "macos"),
     );
     let fallback_script = toolbar_script.clone();
+    let load_watch = Arc::new(LoadWatch::default());
+    let page_load_watch = load_watch.clone();
     let window = builder
         .zoom_hotkeys_enabled(true)
         .initialization_script(toolbar_script)
         .on_page_load(move |window, payload| {
-            if payload.event() != PageLoadEvent::Finished {
+            if payload.event() == PageLoadEvent::Started {
+                page_load_watch.start(&window, title.clone(), false);
                 return;
             }
+            page_load_watch.finish();
             let app = window.app_handle();
+            if !app
+                .state::<SharedState>()
+                .lock()
+                .unwrap()
+                .sites
+                .contains(site)
+            {
+                return;
+            }
             let (show_toolbar, theme_mode, compact) = app
                 .try_state::<SharedState>()
                 .map(|state| {
@@ -357,9 +295,13 @@ fn build_site_window(
                  window.__linuxdo_desktop_theme = '{mode}';\n\
                  window.__linuxdo_desktop_system_dark = {system_dark};\n\
                  window.__linuxdo_desktop_refresh_toolbar?.();\n\
+                 window.__linuxdo_desktop_notice?.('load', null);\n\
                  {scroll_restore}"
             ));
-            if site_for_url(payload.url()) != Some(site) {
+            refresh_window_site_options(&window);
+            sync_history_controls(&window);
+            sync_settings_warning(&window);
+            if site_settings::locate(app, payload.url()) != Some(site) {
                 if let Err(error) = update_page_theme(app, &window, false) {
                     eprintln!("Could not update window appearance: {error}");
                 }
@@ -369,13 +311,13 @@ fn build_site_window(
             // Navigations to a different supported site reveal that site's
             // window instead of replacing this WebView. Everything else
             // (articles, OAuth redirects, third-party links) loads normally.
-            let Some(target_site) = site_for_url(target) else {
+            let Some(target_site) = site_settings::locate(&navigation_app, target) else {
                 return true;
             };
-            if target_site.label() == navigation_label {
+            if target_site == site || is_preloading(&navigation_app, site) {
                 return true;
             }
-            let deep_url = deep_navigation_url(target);
+            let deep_url = route_site_url(&navigation_app, target_site, target);
             let app = navigation_app.clone();
             // run_on_main_thread executes inline when already on the UI thread.
             // Queue from a worker so the navigation callback returns before
@@ -398,6 +340,9 @@ fn build_site_window(
         .on_new_window({
             let new_window_app = app.clone();
             move |url, _features| {
+                if is_preloading(&new_window_app, site) {
+                    return tauri::webview::NewWindowResponse::Deny;
+                }
                 // target=_blank / window.open never spawns an app window:
                 // juejin opens every post with target=_blank, so supported
                 // site URLs are routed back into the shell and the rest go
@@ -412,6 +357,7 @@ fn build_site_window(
             }
         })
         .build()?;
+    load_watch.start(&window, site_settings::title(app, site), true);
     if theme_mode == ThemeMode::System && window.theme().ok() == Some(Theme::Dark) {
         let _ = window.set_background_color(Some(window_background(true)));
     }
@@ -424,9 +370,9 @@ static STARTUP_TIMING: std::sync::OnceLock<std::time::Instant> = std::sync::Once
 
 fn log_site_window_count(app: &AppHandle) {
     if let Some(startup) = STARTUP_TIMING.get() {
-        let count = Site::all()
+        let count = site_settings::all(app)
             .into_iter()
-            .filter(|site| app.get_webview_window(site.label()).is_some())
+            .filter(|site| app.get_webview_window(&site.label()).is_some())
             .count();
         eprintln!(
             "Site WebViews: {count} at {} ms",
@@ -466,7 +412,7 @@ fn restore_active_site_window(app: &AppHandle) {
         #[allow(deprecated)]
         ns_app.activateIgnoringOtherApps(true);
     }
-    if let Some(window) = app.get_webview_window(active.label()) {
+    if let Some(window) = app.get_webview_window(&active.label()) {
         if window.is_minimized().unwrap_or(false) {
             let _ = window.unminimize();
         }
@@ -483,8 +429,8 @@ fn install_macos_activation_observer(app: &AppHandle) {
     let observer_app = app.clone();
     let block = RcBlock::new(move |_notification: NonNull<NSNotification>| {
         let mut has_visible = false;
-        for site in Site::all() {
-            if let Some(window) = observer_app.get_webview_window(site.label()) {
+        for site in site_settings::all(&observer_app) {
+            if let Some(window) = observer_app.get_webview_window(&site.label()) {
                 if window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false) {
                     ensure_window_opaque(&window);
                     has_visible = true;
@@ -517,7 +463,21 @@ fn install_macos_activation_observer(app: &AppHandle) {
 /// specific post or topic) loads in the incoming window; a site-root switch
 /// keeps whatever page that window already shows.
 fn reveal_site_window(app: &AppHandle, target: Site, url: Option<Url>) -> tauri::Result<()> {
-    if let Some(incoming) = app.get_webview_window(target.label()) {
+    if !app
+        .state::<SharedState>()
+        .lock()
+        .unwrap()
+        .sites
+        .contains(target)
+    {
+        return Ok(());
+    }
+    app.state::<SharedState>()
+        .lock()
+        .unwrap()
+        .preloading
+        .remove(&target);
+    if let Some(incoming) = app.get_webview_window(&target.label()) {
         if let Some(url) = url {
             if incoming.url().ok().as_ref() != Some(&url) {
                 incoming.navigate(url)?;
@@ -539,15 +499,15 @@ fn reveal_site_window(app: &AppHandle, target: Site, url: Option<Url>) -> tauri:
         let restore_reading = url.is_none();
         let resume = url
             .or_else(|| resume_url(app, target))
-            .unwrap_or_else(|| target.home_url().parse().expect("valid site URL"));
+            .unwrap_or_else(|| site_settings::home(app, target));
         let origin = visible_window_origin(app);
         let incoming = build_site_window(app, target, resume, origin, restore_reading)?;
         show_site_window(&incoming)?;
         log_site_window_count(app);
     }
-    for site in Site::all() {
+    for site in site_settings::all(app) {
         if site != target {
-            if let Some(window) = app.get_webview_window(site.label()) {
+            if let Some(window) = app.get_webview_window(&site.label()) {
                 hide_site_window(&window);
             }
         }
@@ -625,21 +585,22 @@ fn deep_navigation_url(url: &Url) -> Option<Url> {
 /// window, cross-site links load in the other site's window — and everything
 /// else opens in the system browser.
 fn route_new_window(app: &AppHandle, source: Site, url: Url) {
-    let Some(target_site) = site_for_url(&url) else {
+    let Some(target_site) = site_settings::locate(app, &url) else {
         // Ignore non-web schemes (about:blank, custom schemes) instead of
         // puzzling the user with an empty browser tab.
         open_in_browser(&url);
         return;
     };
     if target_site == source {
-        if let Some(window) = app.get_webview_window(source.label()) {
+        if let Some(window) = app.get_webview_window(&source.label()) {
             if let Err(error) = window.navigate(url) {
                 eprintln!("Could not follow new-window link in-app: {error}");
             }
         }
         return;
     }
-    if let Err(error) = reveal_site_window(app, target_site, deep_navigation_url(&url)) {
+    if let Err(error) = reveal_site_window(app, target_site, route_site_url(app, target_site, &url))
+    {
         eprintln!("Could not switch site for new-window link: {error}");
     }
 }
@@ -714,128 +675,31 @@ fn launch_browser(url: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Small JSON state file remembering the last site, per-site last URLs and
-/// toolbar visibility.
-fn settings_path(app: &AppHandle) -> Option<std::path::PathBuf> {
-    app.path()
-        .app_data_dir()
-        .ok()
-        .map(|dir| dir.join("settings.json"))
-}
-
-fn lock_app_data(directory: &std::path::Path) -> std::io::Result<std::fs::File> {
-    std::fs::create_dir_all(directory)?;
-    // Keep the lock file in place. The OS releases the lock when the app exits.
-    let file = std::fs::File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(directory.join("instance.lock"))?;
-    file.try_lock()?;
-    Ok(file)
-}
-
-fn decode_settings(bytes: std::io::Result<Vec<u8>>) -> Result<AppState, String> {
-    let value: serde_json::Value = match bytes {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string())?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(settings_from_json(&serde_json::Value::Null));
-        }
-        Err(error) => return Err(error.to_string()),
-    };
-    if !value.is_object() {
-        return Err("Settings must contain a JSON object".into());
-    }
-    Ok(settings_from_json(&value))
-}
-
-fn settings_from_json(value: &serde_json::Value) -> AppState {
-    let site_urls: std::collections::BTreeMap<Site, Url> = value
-        .get("site_urls")
-        .and_then(|v| v.as_object())
-        .map(|entries| {
-            entries
-                .iter()
-                .filter_map(|(key, url)| {
-                    let site = Site::from_persisted(key)?;
-                    let url = url.as_str()?.parse().ok()?;
-                    (site_for_url(&url) == Some(site)).then_some((site, url))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let scroll_positions = site_urls
-        .keys()
-        .filter_map(|site| {
-            let y = value
-                .get("scroll_positions")?
-                .get(site.persist_key())?
-                .as_u64()?;
-            Some((*site, u32::try_from(y).ok()?))
-        })
-        .collect();
-    AppState {
-        active: value
-            .get("active")
-            .and_then(|v| v.as_str())
-            .and_then(Site::from_persisted)
-            .unwrap_or(Site::LinuxDo),
-        show_toolbar: value
-            .get("show_toolbar")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true),
-        compact_toolbar: value
-            .get("compact_toolbar")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false),
-        theme_mode: value
-            .get("theme_mode")
-            .and_then(|v| v.as_str())
-            .map(ThemeMode::from_persisted)
-            .unwrap_or(ThemeMode::System),
-        dark_pages: Default::default(),
-        site_urls,
-        scroll_positions,
-        reading_revisions: Default::default(),
-        settings_dirty: false,
-    }
-}
-
 fn save_settings(app: &AppHandle, state: &mut AppState) -> Result<(), String> {
     app.state::<SettingsWriter>().schedule(state)
 }
 
-fn settings_json(state: &AppState) -> String {
-    let site_urls: serde_json::Map<String, serde_json::Value> = state
-        .site_urls
-        .iter()
-        .map(|(site, url)| {
-            (
-                site.persist_key().to_owned(),
-                serde_json::json!(url.as_str()),
-            )
-        })
-        .collect();
-    serde_json::json!({
-        "active": state.active.persist_key(),
-        "show_toolbar": state.show_toolbar,
-        "compact_toolbar": state.compact_toolbar,
-        "theme_mode": state.theme_mode.persist_key(),
-        "site_urls": site_urls,
-        "scroll_positions": state.scroll_positions.iter()
-            .map(|(site, y)| (site.persist_key(), *y))
-            .collect::<std::collections::BTreeMap<_, _>>(),
-    })
-    .to_string()
+fn sync_settings_warning(window: &WebviewWindow) {
+    let warning = window
+        .app_handle()
+        .state::<SharedState>()
+        .lock()
+        .unwrap()
+        .settings_warning;
+    let message = serde_json::to_string(&warning).expect("serializable settings warning");
+    let _ = window.eval(format!(
+        "window.__linuxdo_desktop_notice?.('settings', {message});"
+    ));
 }
 
-fn write_app_data(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+fn update_settings_warning(app: &AppHandle, warning: Option<&'static str>) {
+    app.state::<SharedState>().lock().unwrap().settings_warning = warning;
+    site_settings::show_storage_warning(app, warning);
+    for site in site_settings::all(app) {
+        if let Some(window) = app.get_webview_window(&site.label()) {
+            sync_settings_warning(&window);
+        }
     }
-    let temporary = path.with_extension("tmp");
-    std::fs::write(&temporary, bytes)?;
-    std::fs::rename(temporary, path)
 }
 
 /// Where `site` was last left, if the toolbar script reported it and it is
@@ -843,43 +707,11 @@ fn write_app_data(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> std::io::R
 fn resume_url(app: &AppHandle, site: Site) -> Option<Url> {
     let state = app.try_state::<SharedState>()?;
     let url = state.lock().unwrap().site_urls.get(&site).cloned()?;
-    if site_for_url(&url) == Some(site) {
+    if site_settings::locate(app, &url) == Some(site) {
         Some(url)
     } else {
         None
     }
-}
-
-#[tauri::command]
-fn navigate_history(window: WebviewWindow, forward: bool) -> Result<(), String> {
-    step_history(&window, forward).map_err(|error| error.to_string())
-}
-
-fn step_history(window: &WebviewWindow, forward: bool) -> tauri::Result<()> {
-    #[cfg(target_os = "macos")]
-    return window.with_webview(move |webview| {
-        // Tauri supplies a live WKWebView on the main thread for this callback.
-        let webview = unsafe { &*webview.inner().cast::<WKWebView>() };
-        // Select the adjacent entry explicitly, including same-document routes.
-        unsafe {
-            let list = webview.backForwardList();
-            let item = if forward {
-                list.forwardItem()
-            } else {
-                list.backItem()
-            };
-            if let Some(item) = item {
-                webview.goToBackForwardListItem(&item);
-            }
-        }
-    });
-
-    #[cfg(not(target_os = "macos"))]
-    window.eval(if forward {
-        "window.history.forward();"
-    } else {
-        "window.history.back();"
-    })
 }
 
 /// Toolbar-script command: record the page a site is on so the next launch
@@ -905,7 +737,7 @@ fn accept_reading_snapshot(
     let (Some(site), Ok(url)) = (Site::from_label(label), Url::parse(url)) else {
         return Ok(());
     };
-    if site_for_url(&url) != Some(site) {
+    if site_settings::locate(app, &url) != Some(site) {
         return Ok(());
     }
     if let Some(startup) = STARTUP_TIMING.get() {
@@ -920,50 +752,13 @@ fn accept_reading_snapshot(
         return Err("app state missing".into());
     };
     let mut state = state.lock().unwrap();
+    if !state.sites.contains(site) {
+        return Ok(());
+    }
     if record_reading_snapshot(&mut state, site, url, scroll_y, revision) || state.settings_dirty {
         save_settings(app, &mut state)?;
     }
     Ok(())
-}
-
-fn record_reading_snapshot(
-    state: &mut AppState,
-    site: Site,
-    url: Url,
-    scroll_y: Option<u32>,
-    revision: u64,
-) -> bool {
-    if state
-        .reading_revisions
-        .get(&site)
-        .is_some_and(|last| *last >= revision)
-    {
-        return false;
-    }
-    state.reading_revisions.insert(site, revision);
-    let url_changed = record_reading_position(state, site, url.clone(), None);
-    let scroll_changed = scroll_y.is_some() && record_reading_position(state, site, url, scroll_y);
-    url_changed || scroll_changed
-}
-
-fn record_reading_position(
-    state: &mut AppState,
-    site: Site,
-    url: Url,
-    scroll_y: Option<u32>,
-) -> bool {
-    let same_page = state.site_urls.get(&site) == Some(&url);
-    if let Some(y) = scroll_y {
-        if same_page && state.scroll_positions.get(&site).copied().unwrap_or(0) != y {
-            state.scroll_positions.insert(site, y);
-            return true;
-        }
-    } else if !same_page {
-        state.site_urls.insert(site, url);
-        state.scroll_positions.remove(&site);
-        return true;
-    }
-    false
 }
 
 #[tauri::command]
@@ -985,7 +780,14 @@ fn set_theme_mode(app: AppHandle, mode: String) -> Result<(), String> {
 #[tauri::command]
 fn report_page_theme(app: AppHandle, window: WebviewWindow, dark: bool) -> Result<(), String> {
     let site = Site::from_label(window.label());
-    if site.is_none() || window.url().ok().as_ref().and_then(site_for_url) != site {
+    if site.is_none()
+        || window
+            .url()
+            .ok()
+            .as_ref()
+            .and_then(|url| site_settings::locate(&app, url))
+            != site
+    {
         return Ok(());
     }
     update_page_theme(&app, &window, dark)
@@ -1016,23 +818,22 @@ fn update_page_theme(app: &AppHandle, window: &WebviewWindow, dark: bool) -> Res
 fn current_site_window(app: &AppHandle) -> Option<WebviewWindow> {
     let state = app.try_state::<SharedState>()?;
     let active = state.lock().unwrap().active;
-    app.get_webview_window(active.label())
+    app.get_webview_window(&active.label())
 }
 
 /// Toggle the floating toolbar on every loaded site page by flipping the
 /// host element's display style from outside the closed shadow root.
 fn apply_toolbar_visibility(app: &AppHandle, visible: bool) {
-    for site in Site::all() {
-        let Some(window) = app.get_webview_window(site.label()) else {
+    for site in site_settings::all(app) {
+        let Some(window) = app.get_webview_window(&site.label()) else {
             continue;
         };
-        let display = if visible { "'block'" } else { "'none'" };
         let hidden = !visible;
         let _ = window.eval(format!(
             "(() => {{ \
                const host = document.getElementById('__linuxdo_desktop_toolbar'); \
                window.__linuxdo_desktop_toolbar_hidden = {hidden}; \
-               if (host) host.style.setProperty('display', {display}, 'important'); \
+               host?.toggleAttribute('data-hidden', {hidden}); \
              }})();"
         ));
     }
@@ -1086,8 +887,8 @@ fn apply_theme(app: &AppHandle, mode: ThemeMode) {
         .unwrap()
         .dark_pages
         .clone();
-    for site in Site::all() {
-        let Some(window) = app.get_webview_window(site.label()) else {
+    for site in site_settings::all(app) {
+        let Some(window) = app.get_webview_window(&site.label()) else {
             continue;
         };
         sync_window_theme(&window, mode, dark_pages.contains(&site));
@@ -1131,6 +932,8 @@ fn build_app_menu(app: &AppHandle, active: Site, theme_mode: ThemeMode) -> tauri
     // so they work everywhere in the page, and the system Edit menu provides
     // Cmd+C/X/V/A with real pasteboard behavior.
     let reload = MenuItem::with_id(app, "reload", "刷新页面", true, Some("CmdOrCtrl+R"))?;
+    let home = MenuItem::with_id(app, "site-home", "打开当前站点首页", true, None::<&str>)?;
+    let data_dir = MenuItem::with_id(app, "open-data-dir", "打开数据目录", true, None::<&str>)?;
     let back = MenuItem::with_id(app, "back", "返回", true, Some("CmdOrCtrl+["))?;
     let forward = MenuItem::with_id(app, "forward", "前进", true, Some("CmdOrCtrl+]"))?;
     let focus_address = MenuItem::with_id(
@@ -1194,6 +997,8 @@ fn build_app_menu(app: &AppHandle, active: Site, theme_mode: ThemeMode) -> tauri
 
     let view_menu = SubmenuBuilder::new(app, "显示")
         .item(&reload)
+        .item(&home)
+        .item(&data_dir)
         .separator()
         .item(&back)
         .item(&forward)
@@ -1209,16 +1014,20 @@ fn build_app_menu(app: &AppHandle, active: Site, theme_mode: ThemeMode) -> tauri
 
     // One menu entry per site with Cmd+1..5 accelerators, mirroring the
     // toolbar dropdown for keyboard switching.
-    let mut site_menu = SubmenuBuilder::new(app, "站点");
-    let mut site_items = Vec::with_capacity(Site::all().len());
-    for (index, site) in Site::all().into_iter().enumerate() {
+    let manage_sites =
+        MenuItem::with_id(app, "manage-sites", "站点设置…", true, Some("CmdOrCtrl+,"))?;
+    let mut site_menu = SubmenuBuilder::new(app, "站点")
+        .item(&manage_sites)
+        .separator();
+    let mut site_items = Vec::with_capacity(site_settings::all(app).len());
+    for (index, site) in site_settings::all(app).into_iter().enumerate() {
         let item = CheckMenuItem::with_id(
             app,
             format!("site-{}", site.persist_key()),
-            site.title(),
+            site_settings::title(app, site),
             true,
             site == active,
-            Some(format!("CmdOrCtrl+{}", index + 1)),
+            (index < 9).then(|| format!("CmdOrCtrl+{}", index + 1)),
         )?;
         site_menu = site_menu.item(&item);
         site_items.push((site, item));
@@ -1260,7 +1069,7 @@ fn build_app_menu(app: &AppHandle, active: Site, theme_mode: ThemeMode) -> tauri
         .build()?;
 
     app.set_menu(menu)?;
-    app.manage(MenuState {
+    let state = MenuState {
         theme_items: [
             (ThemeMode::System, theme_system),
             (ThemeMode::Light, theme_light),
@@ -1268,19 +1077,47 @@ fn build_app_menu(app: &AppHandle, active: Site, theme_mode: ThemeMode) -> tauri
         ],
         site_items,
         compact_toolbar: compact,
-    });
+    };
+    if let Some(menu_state) = app.try_state::<Mutex<MenuState>>() {
+        *menu_state.lock().unwrap() = state;
+    } else {
+        app.manage(Mutex::new(state));
+    }
     Ok(())
 }
 
 fn handle_menu_event(app: &AppHandle, id: &str) {
     match id {
         "quit" => app.exit(0),
+        "manage-sites" => {
+            if let Err(error) = site_settings::show(app) {
+                eprintln!("Could not show site settings: {error}");
+            }
+        }
+        "site-home" => {
+            if let Some(window) = current_site_window(app) {
+                if let Some(site) = Site::from_label(window.label()) {
+                    if let Err(error) = window.navigate(site_settings::home(app, site)) {
+                        eprintln!("Could not open site home: {error}");
+                    }
+                }
+            }
+        }
+        "open-data-dir" => {
+            if let Ok(directory) = app.path().app_data_dir() {
+                let _ = std::thread::spawn(move || {
+                    if let Err(error) = launch_browser(&directory.to_string_lossy()) {
+                        eprintln!("Could not open data directory: {error}");
+                    }
+                });
+            }
+        }
         "reload" => {
             if let Some(window) = current_site_window(app) {
                 let retry = match Site::from_label(window.label()) {
                     Some(site) if window.url().ok().is_none_or(|url| !is_web_url(&url)) => {
-                        let url = resume_url(app, site)
-                            .unwrap_or_else(|| site.home_url().parse().expect("valid site URL"));
+                        let url =
+                            resume_url(app, site).unwrap_or_else(|| site_settings::home(app, site));
                         window.navigate(url)
                     }
                     _ => window.reload(),
@@ -1335,11 +1172,13 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
             let _ = save_settings(app, &mut state);
             drop(state);
             let _ = app
-                .state::<MenuState>()
+                .state::<Mutex<MenuState>>()
+                .lock()
+                .unwrap()
                 .compact_toolbar
                 .set_checked(compact);
-            for site in Site::all() {
-                if let Some(window) = app.get_webview_window(site.label()) {
+            for site in site_settings::all(app) {
+                if let Some(window) = app.get_webview_window(&site.label()) {
                     let _ = window.eval(format!(
                         "window.__linuxdo_desktop_toolbar_compact = {compact}; \
                          window.__linuxdo_desktop_refresh_toolbar?.();"
@@ -1381,7 +1220,10 @@ pub fn run() {
     }
     let app = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
-            navigate_history,
+            site_settings::get_site_settings,
+            site_settings::save_site_settings,
+            navigation::navigate_history,
+            navigation::refresh_site_controls,
             report_site_url,
             set_theme_mode,
             report_page_theme,
@@ -1392,7 +1234,7 @@ pub fn run() {
         .setup(move |app| {
             let mut settings_file = settings_path(app.handle());
             let settings = settings_file.as_ref().map(|path| decode_settings(std::fs::read(path)));
-            let settings = match settings {
+            let mut settings = match settings {
                 Some(Ok(settings)) => settings,
                 Some(Err(error)) => {
                     eprintln!("Could not read settings; original file retained and saving disabled for this session: {error}");
@@ -1404,21 +1246,35 @@ pub fn run() {
                     settings_from_json(&serde_json::Value::Null)
                 }
             };
+            if settings_file.is_none() {
+                settings.settings_warning = Some("阅读位置和偏好无法保存。可通过「显示 → 打开数据目录」检查设置文件。");
+            }
             let show_toolbar = settings.show_toolbar;
             let theme_mode = settings.theme_mode;
             let active = settings.active;
+            for custom in &settings.sites.custom {
+                site_settings::allow_toolbar(app.handle(), custom)?;
+            }
 
             // The page-load handler needs preferences as soon as it runs.
             let settings = Arc::new(Mutex::new(settings));
-            app.manage(SettingsWriter::start(settings_file, settings.clone())?);
+            let writer_app = app.handle().clone();
+            app.manage(SettingsWriter::start(settings_file, settings.clone(), move |failed| {
+                let ui_app = writer_app.clone();
+                let _ = writer_app.run_on_main_thread(move || {
+                    update_settings_warning(&ui_app, failed.then_some(
+                        "阅读位置暂时无法保存。可通过「显示 → 打开数据目录」检查设置文件。",
+                    ));
+                });
+            })?);
             app.manage(settings);
-            app.manage(reading_list::load(app.handle()));
+            app.manage(reading_list::load(app.handle())?);
             apply_theme(app.handle(), theme_mode);
 
             // Create the remembered (or default) site's window first, reopening
             // the page that site was last left on.
             let resume = resume_url(app.handle(), active)
-                .unwrap_or_else(|| active.home_url().parse().expect("valid site URL"));
+                .unwrap_or_else(|| site_settings::home(app.handle(), active));
             build_app_menu(app.handle(), active, theme_mode)?;
             let window = build_site_window(app.handle(), active, resume, None, true)?;
             window.show()?;
@@ -1439,6 +1295,7 @@ pub fn run() {
             }
             #[cfg(target_os = "macos")]
             install_macos_activation_observer(app.handle());
+            site_settings::preload(app.handle());
 
             Ok(())
         })
@@ -1496,12 +1353,17 @@ pub fn run() {
                 return;
             };
             let mut state = state.lock().unwrap();
+            if !state.sites.contains(site) { return; }
             if state.active != site {
                 state.active = site;
                 let _ = save_settings(app, &mut state);
             }
             drop(state);
             sync_site_menu(app, site);
+            if let Some(window) = app.get_webview_window(&site.label()) {
+                sync_history_controls(&window);
+                sync_settings_warning(&window);
+            }
         })
         .build(tauri::generate_context!())
         .expect("error while running LinuxDo desktop application");
@@ -1537,6 +1399,7 @@ pub fn run() {
             }
         }
         RunEvent::Exit => {
+            app.state::<reading_list::ReadingList>().finish();
             app.state::<SettingsWriter>()
                 .flush(&app.state::<SharedState>());
         }
@@ -1551,9 +1414,9 @@ pub fn run() {
             event: WindowEvent::Destroyed,
             ..
         } => {
-            let remaining = Site::all()
+            let remaining = site_settings::all(app)
                 .into_iter()
-                .filter_map(|site| app.get_webview_window(site.label()))
+                .filter_map(|site| app.get_webview_window(&site.label()))
                 .count();
             if remaining == 0 {
                 app.exit(0);
@@ -1577,8 +1440,8 @@ fn capture_reading_before_exit(app: &AppHandle, code: i32) {
     }
 
     let (send, receive) = std::sync::mpsc::channel();
-    for site in Site::all() {
-        let Some(window) = app.get_webview_window(site.label()) else {
+    for site in site_settings::all(app) {
+        let Some(window) = app.get_webview_window(&site.label()) else {
             continue;
         };
         let send = send.clone();
@@ -1601,7 +1464,7 @@ fn capture_reading_before_exit(app: &AppHandle, code: i32) {
             if let Some(snapshot) = snapshot {
                 let _ = accept_reading_snapshot(
                     &app,
-                    site.label(),
+                    &site.label(),
                     &snapshot.url,
                     snapshot.scroll_y,
                     snapshot.revision,
@@ -1613,9 +1476,53 @@ fn capture_reading_before_exit(app: &AppHandle, code: i32) {
     });
 }
 
+fn is_preloading(app: &AppHandle, site: Site) -> bool {
+    app.state::<SharedState>()
+        .lock()
+        .unwrap()
+        .preloading
+        .contains(&site)
+}
+
+fn route_site_url(app: &AppHandle, site: Site, url: &Url) -> Option<Url> {
+    if matches!(site, Site::Custom(_)) && &site_settings::home(app, site) == url {
+        None
+    } else {
+        deep_navigation_url(url)
+    }
+}
+
+fn refresh_window_site_options(window: &WebviewWindow) {
+    let shared = window.app_handle().state::<SharedState>();
+    let state = shared.lock().unwrap();
+    let Some(site) = Site::from_label(window.label()).filter(|&site| state.sites.contains(site))
+    else {
+        return;
+    };
+    let home = state.sites.home(site);
+    let options = state.sites.toolbar_options();
+    let title = state.sites.title(site);
+    drop(state);
+    let _ = window.set_title(&title);
+    let home = serde_json::to_string(home.as_str()).unwrap();
+    let _ = window.eval(format!(
+        "window.__linuxdo_desktop_site = {home}; window.__linuxdo_desktop_site_options = {options}; window.__linuxdo_desktop_refresh_sites?.();"
+    ));
+}
+
+fn refresh_site_options(app: &AppHandle) {
+    for site in site_settings::all(app) {
+        if let Some(window) = app.get_webview_window(&site.label()) {
+            refresh_window_site_options(&window);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::record_reading_position;
+    use crate::site::site_for_url;
 
     #[test]
     fn data_directory_lock_rejects_a_second_writer_then_releases() {
@@ -1707,8 +1614,8 @@ mod tests {
         }
         // Round-trip persistence keys, including the pre-multi-site values.
         for site in sites {
-            assert_eq!(Site::from_persisted(site.persist_key()), Some(site));
-            assert_eq!(Site::from_label(site.label()), Some(site));
+            assert_eq!(Site::from_persisted(&site.persist_key()), Some(site));
+            assert_eq!(Site::from_label(&site.label()), Some(site));
         }
         assert_eq!(Site::from_persisted("linuxdo"), Some(Site::LinuxDo));
         assert_eq!(Site::from_persisted("juejin"), Some(Site::Juejin));

@@ -1,9 +1,14 @@
-use std::{path::PathBuf, sync::Mutex};
+use std::{
+    path::{Path, PathBuf},
+    sync::{mpsc, Arc, Mutex},
+    thread,
+};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindowBuilder};
+use tokio::sync::oneshot;
 
-use crate::{current_site_window, reveal_site_window, site_for_url};
+use crate::{current_site_window, reveal_site_window, site_settings};
 
 const LABEL: &str = "reading-list";
 
@@ -18,24 +23,115 @@ pub(crate) struct Entry {
 pub(crate) struct DisplayEntry {
     #[serde(flatten)]
     entry: Entry,
-    site: &'static str,
+    site: String,
 }
 
-pub(crate) struct ReadingList(Mutex<Result<Vec<Entry>, String>>);
+type Entries = Mutex<Result<Vec<Entry>, String>>;
+type EditResult = Result<(), String>;
 
-fn path(app: &AppHandle) -> Result<PathBuf, String> {
-    app.path()
+pub(crate) struct ReadingList {
+    entries: Arc<Entries>,
+    writer: Mutex<Option<Writer>>,
+}
+
+struct Writer {
+    send: mpsc::Sender<(Edit, oneshot::Sender<EditResult>)>,
+    thread: thread::JoinHandle<()>,
+}
+
+enum Edit {
+    Save(Entry),
+    Update { url: String, read: Option<bool> },
+}
+
+impl Edit {
+    fn apply(self, entries: &mut Vec<Entry>) -> bool {
+        match self {
+            Self::Save(entry) => {
+                if entries.iter().any(|saved| saved.url == entry.url) {
+                    return false;
+                }
+                entries.insert(0, entry);
+                true
+            }
+            Self::Update {
+                url,
+                read: Some(read),
+            } => {
+                let Some(entry) = entries.iter_mut().find(|entry| entry.url == url) else {
+                    return false;
+                };
+                std::mem::replace(&mut entry.read, read) != read
+            }
+            Self::Update { url, read: None } => {
+                let before = entries.len();
+                entries.retain(|entry| entry.url != url);
+                entries.len() != before
+            }
+        }
+    }
+}
+
+impl ReadingList {
+    fn from_path(path: Result<PathBuf, String>) -> std::io::Result<Self> {
+        let entries = path
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|path| decode_entries(std::fs::read(path)));
+        if let Err(error) = &entries {
+            eprintln!("Could not load reading list: {error}");
+        }
+        let entries = Arc::new(Mutex::new(entries));
+        let worker_entries = entries.clone();
+        let (send, receive) = mpsc::channel::<(Edit, oneshot::Sender<EditResult>)>();
+        let thread = thread::Builder::new()
+            .name("reading-list-writer".into())
+            .spawn(move || {
+                for (edit, completion) in receive {
+                    let result = path
+                        .as_ref()
+                        .map_err(Clone::clone)
+                        .and_then(|path| write_edit(&worker_entries, path, edit));
+                    let _ = completion.send(result);
+                }
+            })?;
+        Ok(Self {
+            entries,
+            writer: Mutex::new(Some(Writer { send, thread })),
+        })
+    }
+
+    fn enqueue(&self, edit: Edit) -> Result<oneshot::Receiver<EditResult>, String> {
+        let (completion, receive) = oneshot::channel();
+        let writer = self.writer.lock().unwrap();
+        writer
+            .as_ref()
+            .ok_or("稍后读已停止写入")?
+            .send
+            .send((edit, completion))
+            .map_err(|_| "稍后读写入失败".to_owned())?;
+        Ok(receive)
+    }
+
+    pub(crate) fn finish(&self) {
+        let writer = self.writer.lock().unwrap().take();
+        if let Some(Writer { send, thread }) = writer {
+            // The worker drains accepted edits before exiting and never waits on the UI.
+            drop(send);
+            if thread.join().is_err() {
+                eprintln!("Reading list writer stopped unexpectedly");
+            }
+        }
+    }
+}
+
+pub(crate) fn load(app: &AppHandle) -> std::io::Result<ReadingList> {
+    let path = app
+        .path()
         .app_data_dir()
         .map(|dir| dir.join("reading-list.json"))
-        .map_err(|error| error.to_string())
-}
-
-pub(crate) fn load(app: &AppHandle) -> ReadingList {
-    let entries = path(app).and_then(|path| decode_entries(std::fs::read(path)));
-    if let Err(error) = &entries {
-        eprintln!("Could not load reading list: {error}");
-    }
-    ReadingList(Mutex::new(entries))
+        .map_err(|error| error.to_string());
+    ReadingList::from_path(path)
 }
 
 fn decode_entries(bytes: std::io::Result<Vec<u8>>) -> Result<Vec<Entry>, String> {
@@ -46,16 +142,24 @@ fn decode_entries(bytes: std::io::Result<Vec<u8>>) -> Result<Vec<Entry>, String>
     }
 }
 
-fn edit(app: &AppHandle, change: impl FnOnce(&mut Vec<Entry>)) -> Result<(), String> {
-    let state = app.state::<ReadingList>();
-    let mut entries = state.0.lock().unwrap();
-    let mut updated = entries.as_ref().map_err(Clone::clone)?.clone();
-    change(&mut updated);
-    let path = path(app)?;
+fn write_edit(entries: &Entries, path: &Path, edit: Edit) -> EditResult {
+    let mut updated = entries
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map_err(Clone::clone)?
+        .clone();
+    if !edit.apply(&mut updated) {
+        return Ok(());
+    }
     let bytes = serde_json::to_vec_pretty(&updated).map_err(|error| error.to_string())?;
-    crate::write_app_data(&path, bytes).map_err(|error| error.to_string())?;
-    *entries = Ok(updated);
+    crate::settings::write_app_data(path, bytes).map_err(|error| error.to_string())?;
+    *entries.lock().unwrap() = Ok(updated);
     Ok(())
+}
+
+async fn edit_result(receive: Result<oneshot::Receiver<EditResult>, String>) -> EditResult {
+    receive?.await.map_err(|_| "稍后读写入失败".to_owned())?
 }
 
 pub(crate) fn save_current_page(app: &AppHandle) {
@@ -79,50 +183,37 @@ pub(crate) fn save_current_page(app: &AppHandle) {
             let Ok(url) = Url::parse(&page.url) else {
                 return;
             };
-            if site_for_url(&url).is_none() {
+            if site_settings::locate(&app, &url).is_none() {
                 let _ = page_window.eval("alert('请先打开支持站点上的页面。');");
                 return;
             }
-            let ui_app = app.clone();
+            let url = url.to_string();
+            let title = if page.title.trim().is_empty() {
+                url.clone()
+            } else {
+                page.title
+            };
+            let pending = app.state::<ReadingList>().enqueue(Edit::Save(Entry {
+                url,
+                title,
+                read: false,
+            }));
             let window = page_window.clone();
-            let _ = app.run_on_main_thread(move || {
-                save_page(&ui_app, &window, url, page.title);
+            tauri::async_runtime::spawn(async move {
+                match edit_result(pending).await {
+                    Ok(()) => {
+                        let _ = window
+                            .eval("window.__linuxdo_desktop_notice?.('saved', '已添加到稍后读')");
+                    }
+                    Err(error) => {
+                        eprintln!("Could not save page: {error}");
+                        let _ = window.eval("alert('保存到稍后读失败。');");
+                    }
+                }
             });
         },
     ) {
         eprintln!("Could not capture current page: {error}");
-    }
-}
-
-fn save_page(app: &AppHandle, window: &tauri::WebviewWindow, url: Url, title: String) {
-    let title = if title.trim().is_empty() {
-        url.to_string()
-    } else {
-        title
-    };
-    let result = edit(app, |entries| {
-        let url = url.to_string();
-        if !entries.iter().any(|entry| entry.url == url) {
-            entries.insert(
-                0,
-                Entry {
-                    url,
-                    title,
-                    read: false,
-                },
-            );
-        }
-    });
-    match result {
-        Ok(()) => {
-            if let Err(error) = show(app) {
-                eprintln!("Could not show reading list: {error}");
-            }
-        }
-        Err(error) => {
-            eprintln!("Could not save page: {error}");
-            let _ = window.eval("alert('保存到稍后读失败。');");
-        }
     }
 }
 
@@ -146,9 +237,10 @@ pub(crate) fn show(app: &AppHandle) -> tauri::Result<()> {
 
 #[tauri::command]
 pub(crate) fn list_entries(
+    app: AppHandle,
     state: tauri::State<'_, ReadingList>,
 ) -> Result<Vec<DisplayEntry>, String> {
-    let entries = state.0.lock().unwrap();
+    let entries = state.entries.lock().unwrap();
     Ok(entries
         .as_ref()
         .map_err(Clone::clone)?
@@ -157,30 +249,31 @@ pub(crate) fn list_entries(
             let url = Url::parse(&entry.url).ok()?;
             Some(DisplayEntry {
                 entry: entry.clone(),
-                site: site_for_url(&url)?.title(),
+                site: site_settings::locate(&app, &url)
+                    .map(|site| site_settings::title(&app, site))
+                    .unwrap_or_else(|| url.host_str().unwrap_or("").to_owned()),
             })
         })
         .collect())
 }
 
 #[tauri::command]
-pub(crate) fn update_entry(app: AppHandle, url: String, read: Option<bool>) -> Result<(), String> {
-    edit(&app, |entries| {
-        if let Some(read) = read {
-            if let Some(entry) = entries.iter_mut().find(|entry| entry.url == url) {
-                entry.read = read;
-            }
-        } else {
-            entries.retain(|entry| entry.url != url);
-        }
-    })
+pub(crate) async fn update_entry(
+    app: AppHandle,
+    url: String,
+    read: Option<bool>,
+) -> Result<(), String> {
+    let pending = app
+        .state::<ReadingList>()
+        .enqueue(Edit::Update { url, read });
+    edit_result(pending).await
 }
 
 #[tauri::command]
 pub(crate) async fn open_entry(app: AppHandle, url: String) -> Result<(), String> {
     if !app
         .state::<ReadingList>()
-        .0
+        .entries
         .lock()
         .unwrap()
         .as_ref()
@@ -191,7 +284,7 @@ pub(crate) async fn open_entry(app: AppHandle, url: String) -> Result<(), String
         return Err("该页面已从稍后读移除".into());
     }
     let url = Url::parse(&url).map_err(|error| error.to_string())?;
-    let site = site_for_url(&url).ok_or("该站点不可用")?;
+    let site = site_settings::locate(&app, &url).ok_or("该站点不可用")?;
     let (send, mut receive) = tauri::async_runtime::channel(1);
     let ui_app = app.clone();
     app.run_on_main_thread(move || {
@@ -221,5 +314,43 @@ mod tests {
         assert!(decode_entries(Err(ErrorKind::PermissionDenied.into())).is_err());
         assert!(decode_entries(Ok(b"[".to_vec())).is_err());
         assert!(decode_entries(Ok(b"[]".to_vec())).unwrap().is_empty());
+    }
+
+    #[test]
+    fn writer_skips_unchanged_edits_and_drains_pending_changes_on_exit() {
+        let directory =
+            std::env::temp_dir().join(format!("mylindo-reading-list-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let parent = directory.join("data");
+        let path = parent.join("reading-list.json");
+        let list = ReadingList::from_path(Ok(path.clone())).unwrap();
+        let entry = Entry {
+            url: "https://linux.do/t/topic/123".into(),
+            title: "A saved page".into(),
+            read: false,
+        };
+        let submit = |edit| list.enqueue(edit).unwrap().blocking_recv().unwrap();
+        submit(Edit::Save(entry.clone())).unwrap();
+
+        // Prevent disk writes. Duplicate saves must still succeed and failed
+        // edits must leave the committed in-memory list untouched.
+        std::fs::remove_dir_all(&parent).unwrap();
+        std::fs::write(&parent, "").unwrap();
+        submit(Edit::Save(entry.clone())).unwrap();
+        let mark_read = || Edit::Update {
+            url: entry.url.clone(),
+            read: Some(true),
+        };
+        assert!(submit(mark_read()).is_err());
+        assert!(!list.entries.lock().unwrap().as_ref().unwrap()[0].read);
+
+        std::fs::remove_file(parent).unwrap();
+        let pending = list.enqueue(mark_read()).unwrap();
+        list.finish();
+        pending.blocking_recv().unwrap().unwrap();
+        let saved = decode_entries(std::fs::read(path)).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert!(saved[0].read);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }
