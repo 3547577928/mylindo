@@ -1,5 +1,5 @@
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU8, Ordering},
     Arc, Mutex,
 };
 
@@ -184,6 +184,7 @@ struct AppState {
     /// remembered across restarts so a site reopens where reading stopped.
     site_urls: std::collections::BTreeMap<Site, Url>,
     scroll_positions: std::collections::BTreeMap<Site, u32>,
+    reading_revisions: std::collections::BTreeMap<Site, u64>,
     settings_dirty: bool,
 }
 
@@ -608,7 +609,8 @@ fn sync_visible_geometry(app: &AppHandle, incoming: &WebviewWindow) -> tauri::Re
 /// navigations keep the target window's current page, so switching sites
 /// via the dropdown never resets the other site's reading position.
 fn deep_navigation_url(url: &Url) -> Option<Url> {
-    let is_root = matches!(url.path(), "/" | "");
+    let is_root =
+        matches!(url.path(), "/" | "") && url.query().is_none() && url.fragment().is_none();
     (!is_root).then(|| url.clone())
 }
 
@@ -715,12 +717,18 @@ fn settings_path(app: &AppHandle) -> Option<std::path::PathBuf> {
         .map(|dir| dir.join("settings.json"))
 }
 
-fn load_settings(app: &AppHandle) -> AppState {
-    let value = settings_path(app)
-        .and_then(|path| std::fs::read(path).ok())
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or(serde_json::Value::Null);
-    settings_from_json(&value)
+fn decode_settings(bytes: std::io::Result<Vec<u8>>) -> Result<AppState, String> {
+    let value: serde_json::Value = match bytes {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string())?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(settings_from_json(&serde_json::Value::Null));
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    if !value.is_object() {
+        return Err("Settings must contain a JSON object".into());
+    }
+    Ok(settings_from_json(&value))
 }
 
 fn settings_from_json(value: &serde_json::Value) -> AppState {
@@ -770,6 +778,7 @@ fn settings_from_json(value: &serde_json::Value) -> AppState {
         dark_pages: Default::default(),
         site_urls,
         scroll_positions,
+        reading_revisions: Default::default(),
         settings_dirty: false,
     }
 }
@@ -863,14 +872,22 @@ fn report_site_url(
     window: WebviewWindow,
     url: String,
     scroll_y: Option<u32>,
+    revision: u64,
 ) -> Result<(), String> {
-    let Ok(url) = Url::parse(&url) else {
+    accept_reading_snapshot(&app, window.label(), &url, scroll_y, revision)
+}
+
+fn accept_reading_snapshot(
+    app: &AppHandle,
+    label: &str,
+    url: &str,
+    scroll_y: Option<u32>,
+    revision: u64,
+) -> Result<(), String> {
+    let (Some(site), Ok(url)) = (Site::from_label(label), Url::parse(url)) else {
         return Ok(());
     };
-    let Some(site) = site_for_url(&url) else {
-        return Ok(());
-    };
-    if Site::from_label(window.label()) != Some(site) {
+    if site_for_url(&url) != Some(site) {
         return Ok(());
     }
     if let Some(startup) = STARTUP_TIMING.get() {
@@ -885,10 +902,30 @@ fn report_site_url(
         return Err("app state missing".into());
     };
     let mut state = state.lock().unwrap();
-    if record_reading_position(&mut state, site, url, scroll_y) || state.settings_dirty {
-        save_settings(&app, &mut state)?;
+    if record_reading_snapshot(&mut state, site, url, scroll_y, revision) || state.settings_dirty {
+        save_settings(app, &mut state)?;
     }
     Ok(())
+}
+
+fn record_reading_snapshot(
+    state: &mut AppState,
+    site: Site,
+    url: Url,
+    scroll_y: Option<u32>,
+    revision: u64,
+) -> bool {
+    if state
+        .reading_revisions
+        .get(&site)
+        .is_some_and(|last| *last >= revision)
+    {
+        return false;
+    }
+    state.reading_revisions.insert(site, revision);
+    let url_changed = record_reading_position(state, site, url.clone(), None);
+    let scroll_changed = scroll_y.is_some() && record_reading_position(state, site, url, scroll_y);
+    url_changed || scroll_changed
 }
 
 fn record_reading_position(
@@ -1040,6 +1077,7 @@ fn apply_theme(app: &AppHandle, mode: ThemeMode) {
 }
 
 fn build_app_menu(app: &AppHandle, active: Site, theme_mode: ThemeMode) -> tauri::Result<()> {
+    let quit = MenuItem::with_id(app, "quit", "退出 LinuxDo", true, Some("CmdOrCtrl+Q"))?;
     // On macOS the first submenu becomes the system app menu; its standard
     // items (services, hide, hide_others) only exist there.
     #[cfg(target_os = "macos")]
@@ -1055,11 +1093,11 @@ fn build_app_menu(app: &AppHandle, active: Site, theme_mode: ThemeMode) -> tauri
         .hide()
         .hide_others()
         .separator()
-        .quit()
+        .item(&quit)
         .build()?;
 
     #[cfg(not(target_os = "macos"))]
-    let app_menu = SubmenuBuilder::new(app, "文件").quit().build()?;
+    let app_menu = SubmenuBuilder::new(app, "文件").item(&quit).build()?;
 
     let edit_menu = SubmenuBuilder::new(app, "编辑")
         .undo()
@@ -1218,6 +1256,7 @@ fn build_app_menu(app: &AppHandle, active: Site, theme_mode: ThemeMode) -> tauri
 
 fn handle_menu_event(app: &AppHandle, id: &str) {
     match id {
+        "quit" => app.exit(0),
         "reload" => {
             if let Some(window) = current_site_window(app) {
                 let retry = match Site::from_label(window.label()) {
@@ -1333,17 +1372,27 @@ pub fn run() {
             reading_list::open_entry
         ])
         .setup(move |app| {
-            let settings = load_settings(app.handle());
+            let mut settings_file = settings_path(app.handle());
+            let settings = settings_file.as_ref().map(|path| decode_settings(std::fs::read(path)));
+            let settings = match settings {
+                Some(Ok(settings)) => settings,
+                Some(Err(error)) => {
+                    eprintln!("Could not read settings; original file retained and saving disabled for this session: {error}");
+                    settings_file = None;
+                    settings_from_json(&serde_json::Value::Null)
+                }
+                None => {
+                    eprintln!("Settings path unavailable; saving disabled for this session");
+                    settings_from_json(&serde_json::Value::Null)
+                }
+            };
             let show_toolbar = settings.show_toolbar;
             let theme_mode = settings.theme_mode;
             let active = settings.active;
 
             // The page-load handler needs preferences as soon as it runs.
             let settings = Arc::new(Mutex::new(settings));
-            app.manage(SettingsWriter::start(
-                settings_path(app.handle()),
-                settings.clone(),
-            )?);
+            app.manage(SettingsWriter::start(settings_file, settings.clone())?);
             app.manage(settings);
             app.manage(reading_list::load(app.handle()));
             apply_theme(app.handle(), theme_mode);
@@ -1440,6 +1489,21 @@ pub fn run() {
         .expect("error while running LinuxDo desktop application");
 
     app.run(|app, event| match event {
+        RunEvent::ExitRequested { code, api, .. } if code != Some(tauri::RESTART_EXIT_CODE) => {
+            match EXIT_CAPTURE.compare_exchange(
+                0,
+                EXIT_CAPTURE_RUNNING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    api.prevent_exit();
+                    capture_reading_before_exit(app, code.unwrap_or_default());
+                }
+                Err(EXIT_CAPTURE_RUNNING) => api.prevent_exit(),
+                Err(_) => {}
+            }
+        }
         RunEvent::Exit => {
             app.state::<SettingsWriter>()
                 .flush(&app.state::<SharedState>());
@@ -1464,6 +1528,56 @@ pub fn run() {
             }
         }
         _ => {}
+    });
+}
+
+const EXIT_CAPTURE_RUNNING: u8 = 1;
+const EXIT_CAPTURE_COMPLETE: u8 = 2;
+static EXIT_CAPTURE: AtomicU8 = AtomicU8::new(0);
+
+fn capture_reading_before_exit(app: &AppHandle, code: i32) {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Snapshot {
+        url: String,
+        scroll_y: Option<u32>,
+        revision: u64,
+    }
+
+    let (send, receive) = std::sync::mpsc::channel();
+    for site in Site::all() {
+        let Some(window) = app.get_webview_window(site.label()) else {
+            continue;
+        };
+        let send = send.clone();
+        let _ = window.eval_with_callback(
+            "window.__linuxdo_desktop_capture_reading?.() ?? null",
+            move |result| {
+                let snapshot = serde_json::from_str::<Snapshot>(&result).ok();
+                let _ = send.send((site, snapshot));
+            },
+        );
+    }
+    drop(send);
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        // A suspended or unavailable WebView must not block normal exit.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(600);
+        while let Ok((site, snapshot)) =
+            receive.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+        {
+            if let Some(snapshot) = snapshot {
+                let _ = accept_reading_snapshot(
+                    &app,
+                    site.label(),
+                    &snapshot.url,
+                    snapshot.scroll_y,
+                    snapshot.revision,
+                );
+            }
+        }
+        EXIT_CAPTURE.store(EXIT_CAPTURE_COMPLETE, Ordering::Release);
+        app.exit(code);
     });
 }
 
@@ -1562,7 +1676,6 @@ mod tests {
         for url in [
             "https://juejin.cn/",
             "https://linux.do/",
-            "https://linux.do/?page=2",
             "https://www.nodeseek.com/",
             "https://v2ex.com/",
         ] {
@@ -1572,6 +1685,8 @@ mod tests {
             );
         }
         for url in [
+            "https://linux.do/?page=2",
+            "https://linux.do/#latest",
             "https://juejin.cn/post/7360000000000000000",
             "https://linux.do/t/topic/123/5",
             "https://v2ex.com/t/1092000",
@@ -1583,6 +1698,57 @@ mod tests {
                 "deep link should navigate the target window: {url}"
             );
         }
+    }
+
+    #[test]
+    fn newer_reading_snapshots_win_across_routes_and_on_exit() {
+        let mut state = settings_from_json(&serde_json::Value::Null);
+        let site = Site::LinuxDo;
+        let list: Url = "https://linux.do/latest".parse().unwrap();
+        let topic: Url = "https://linux.do/t/topic/123".parse().unwrap();
+
+        assert!(record_reading_snapshot(
+            &mut state,
+            site,
+            topic.clone(),
+            Some(250),
+            1
+        ));
+        assert!(record_reading_snapshot(
+            &mut state,
+            site,
+            list.clone(),
+            Some(800),
+            3
+        ));
+        assert!(!record_reading_snapshot(
+            &mut state,
+            site,
+            topic,
+            Some(500),
+            2
+        ));
+        assert!(!record_reading_snapshot(
+            &mut state,
+            site,
+            list.clone(),
+            None,
+            4
+        ));
+        assert_eq!(state.site_urls[&site], list);
+        assert_eq!(state.scroll_positions[&site], 800);
+        assert!(record_reading_snapshot(&mut state, site, list, Some(0), 5));
+        assert_eq!(state.scroll_positions[&site], 0);
+    }
+
+    #[test]
+    fn settings_only_default_when_the_file_is_missing() {
+        use std::io::ErrorKind;
+        assert!(decode_settings(Err(ErrorKind::NotFound.into())).is_ok());
+        assert!(decode_settings(Err(ErrorKind::PermissionDenied.into())).is_err());
+        assert!(decode_settings(Ok(b"[".to_vec())).is_err());
+        assert!(decode_settings(Ok(b"null".to_vec())).is_err());
+        assert!(decode_settings(Ok(b"{}".to_vec())).is_ok());
     }
 
     #[test]

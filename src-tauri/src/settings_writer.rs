@@ -41,6 +41,9 @@ impl SettingsWriter {
     }
 
     pub(super) fn schedule(&self, state: &mut AppState) -> Result<(), String> {
+        if self.file.path.is_none() {
+            return Ok(());
+        }
         state.settings_dirty = true;
         match self.wake.try_send(()) {
             Ok(()) | Err(mpsc::TrySendError::Full(())) => Ok(()),

@@ -294,29 +294,54 @@
     const address = shadow.getElementById('address');
     let selectedSite = '';
     let observedUrl = '';
-    let acknowledgedUrl = '';
     let scrollTimer;
     let pendingScroll;
-    let failedSnapshot;
-    let readingState = Promise.resolve();
-    const reportReadingState = (snapshot, restored = false) => {
-      readingState = readingState.then(async () => {
-        const { url, scrollY } = snapshot;
-        if (restored) acknowledgedUrl = '';
-        if (acknowledgedUrl !== url) {
-          if (location.href !== url) return;
-          await invoke('report_site_url', { url });
-          acknowledgedUrl = url;
-        }
-        if (scrollY !== undefined) await invoke('report_site_url', snapshot);
-        failedSnapshot = undefined;
-      }).catch((error) => {
-        failedSnapshot = snapshot;
+    let observedScroll = false;
+    let latestReport;
+    let lastRevision = 0;
+    const timeOrigin = Number.isFinite(performance.timeOrigin)
+      ? performance.timeOrigin
+      : Date.now() - performance.now();
+    const nextRevision = () => {
+      // Compare snapshots across documents in the same WebView, including cached pages.
+      const now = Math.round((timeOrigin + performance.now()) * 1000);
+      lastRevision = Math.max(now, lastRevision + 1);
+      return lastRevision;
+    };
+    const captureScroll = () => ({
+      url: location.href,
+      scrollY: Math.max(0, Math.round(window.scrollY)),
+    });
+    window.__linuxdo_desktop_capture_reading = () => {
+      if (!window.__linuxdo_desktop_site_page) return null;
+      const { url, scrollY } = captureScroll();
+      // The initial page may still be waiting to restore its saved offset.
+      return {
+        url,
+        scrollY: scrollY > 0 || observedScroll ? scrollY : undefined,
+        revision: nextRevision(),
+      };
+    };
+    const reportReadingState = (snapshot) => {
+      if (snapshot.url !== location.href) return;
+      const report = { snapshot, acknowledged: false };
+      latestReport = report;
+      const payload = { ...snapshot, revision: nextRevision() };
+      Promise.resolve().then(() => invoke('report_site_url', payload)).then(() => {
+        report.acknowledged = true;
+      }, (error) => {
         console.warn('Could not save reading position:', error);
       });
     };
     const retryReadingState = () => {
-      if (failedSnapshot?.url === location.href) reportReadingState(failedSnapshot);
+      if (pendingScroll) {
+        reportScroll();
+      } else if (latestReport && !latestReport.acknowledged) {
+        const { snapshot } = latestReport;
+        if (snapshot.url === location.href) {
+          reportReadingState(snapshot.scrollY === undefined ? snapshot : captureScroll());
+        }
+      }
     };
     const reportUrl = (restored) => {
       const href = window.location.href;
@@ -324,9 +349,10 @@
       // document has become the site's saved page.
       if (!restored && href === observedUrl) return;
       reportScroll();
+      if (href !== observedUrl) observedScroll = false;
       observedUrl = href;
       if (window.__linuxdo_desktop_site_page) {
-        reportReadingState({ url: href }, restored);
+        reportReadingState({ url: href });
       }
     };
     const reportScroll = () => {
@@ -338,7 +364,8 @@
     };
     const queueScrollReport = () => {
       if (!window.__linuxdo_desktop_site_page || location.href !== observedUrl) return;
-      pendingScroll = { url: observedUrl, scrollY: Math.max(0, Math.round(window.scrollY)) };
+      observedScroll = true;
+      pendingScroll = captureScroll();
       if (scrollTimer === undefined) scrollTimer = setTimeout(reportScroll, 400);
     };
     window.addEventListener('scroll', queueScrollReport, { passive: true });
