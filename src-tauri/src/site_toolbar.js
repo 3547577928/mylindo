@@ -163,13 +163,6 @@
           background: var(--surface);
           box-shadow: inset 0 1px 0 var(--glass-highlight), 0 3px 12px var(--glass-shadow);
         }
-        @supports ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
-          .address, .toolbar {
-            background: var(--glass-tint);
-            -webkit-backdrop-filter: blur(12px) saturate(145%);
-            backdrop-filter: blur(12px) saturate(145%);
-          }
-        }
         .bar {
           box-sizing: border-box;
           width: 100%;
@@ -451,13 +444,14 @@
       clearTimeout(scrollTimer);
       scrollTimer = undefined;
       if (!pendingScroll) return;
-      reportReadingState(pendingScroll);
-      pendingScroll = undefined;
+      pendingScroll = false;
+      if (!window.__linuxdo_desktop_site_page || location.href !== observedUrl || restoreUrl === observedUrl) return;
+      reportReadingState(captureScroll());
     };
     const queueScrollReport = () => {
       if (!window.__linuxdo_desktop_site_page || location.href !== observedUrl || restoreUrl === observedUrl) return;
       observedScroll = true;
-      pendingScroll = captureScroll();
+      pendingScroll = true;
       if (scrollTimer === undefined) scrollTimer = setTimeout(reportScroll, 400);
     };
     window.addEventListener('scroll', queueScrollReport, { passive: true });
@@ -563,7 +557,17 @@
     if (changes.some(({ target, type }) => type === 'childList' &&
         (target === document || target === document.documentElement))) {
       refresh();
-    } else {
+    } else if (changes.some(({ target, type, addedNodes, removedNodes }) => {
+      if (target === document.documentElement || target === document.body) return true;
+      if (type === 'attributes') return target.tagName === 'LINK' || target.tagName === 'STYLE';
+      for (const node of addedNodes) {
+        if (node.tagName === 'LINK' || node.tagName === 'STYLE') return true;
+      }
+      for (const node of removedNodes) {
+        if (node.tagName === 'LINK' || node.tagName === 'STYLE') return true;
+      }
+      return false;
+    })) {
       queuePageTheme();
     }
   });
