@@ -19,6 +19,7 @@
   for (const event of ['wheel', 'touchmove', 'pointerdown']) {
     window.addEventListener(event, cancelScrollRestore, { passive: true, capture: true });
   }
+  // The native menu owns the back and forward shortcuts.
   window.addEventListener('keydown', (event) => {
     const mod = event.metaKey || event.ctrlKey;
     if (mod && !event.shiftKey && !event.altKey) {
@@ -31,18 +32,6 @@
       if (key === 'r') {
         event.preventDefault();
         window.location.reload();
-        return;
-      }
-      if (event.key === '[' || event.key === ']') {
-        event.preventDefault();
-        const forward = event.key === ']';
-        if (window.__linuxdo_desktop_site_page) {
-          invoke('navigate_history', { forward }).catch(console.error);
-        } else if (forward) {
-          window.history.forward();
-        } else {
-          window.history.back();
-        }
         return;
       }
     }

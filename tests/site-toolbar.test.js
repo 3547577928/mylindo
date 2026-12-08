@@ -14,6 +14,7 @@ function createHarness() {
   const scrollResponses = new Map();
   const themeReports = [];
   const controlRefreshes = [];
+  const historySteps = [];
   let failNextTheme = false;
   function newPage(path, initialOffset, { navigation, nativeHistory } = {}) {
     const window = new EventTarget();
@@ -38,7 +39,8 @@ function createHarness() {
     const frames = [];
     const timers = new Map();
     const resizeObservers = new Set();
-    const fire = (type, fields = {}) => window.dispatchEvent(Object.assign(new Event(type), fields));
+    const fire = (type, fields = {}) =>
+      window.dispatchEvent(Object.assign(new Event(type, { cancelable: true }), fields));
     Object.assign(window, {
       location, top: window, scrollY: 0, navigation, matchMedia: () => new EventTarget(),
       history: {
@@ -49,7 +51,8 @@ function createHarness() {
       __linuxdo_desktop_native_history: nativeHistory,
       __linuxdo_desktop_initial_scroll_url: initialOffset === undefined ? undefined : location.href,
       __TAURI_INTERNALS__: {
-        async invoke(command, { url, scrollY, revision, dark } = {}) {
+        async invoke(command, { url, scrollY, revision, dark, forward } = {}) {
+          if (command === 'navigate_history') historySteps.push(forward);
           if (command === 'refresh_site_controls') controlRefreshes.push(location.href);
           if (command === 'report_page_theme') {
             themeReports.push(dark);
@@ -105,6 +108,7 @@ function createHarness() {
     scrollResponses,
     themeReports,
     controlRefreshes,
+    historySteps,
     rejectNextUrl() { failNextUrl = true; },
     rejectNextTheme() { failNextTheme = true; },
   };
@@ -162,6 +166,19 @@ test('same-URL history changes refresh native controls without saving another UR
   await page.flush();
   assert.deepEqual(harness.controlRefreshes, [href, href, href]);
   assert.deepEqual(harness.reports, [{ url: href, scrollY: undefined }]);
+});
+
+test('the toolbar leaves history shortcuts to the native menu and sends one step per button click', () => {
+  const harness = createHarness();
+  const { fire, controls } = harness.newPage('latest', undefined, { nativeHistory: true });
+
+  assert.equal(fire('keydown', { key: '[', metaKey: true }), true);
+  assert.equal(fire('keydown', { key: ']', ctrlKey: true }), true);
+  assert.deepEqual(harness.historySteps, []);
+
+  controls.get('back').dispatchEvent(new Event('click'));
+  controls.get('forward').dispatchEvent(new Event('click'));
+  assert.deepEqual(harness.historySteps, [false, true]);
 });
 
 test('site selector reflects saved custom site changes on an existing page', () => {
