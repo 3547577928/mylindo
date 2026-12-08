@@ -20,7 +20,33 @@
     window.addEventListener(event, cancelScrollRestore, { passive: true, capture: true });
   }
   window.addEventListener('keydown', (event) => {
-    if (!event.metaKey && !event.ctrlKey &&
+    const mod = event.metaKey || event.ctrlKey;
+    if (mod && !event.shiftKey && !event.altKey) {
+      const key = event.key.toLowerCase();
+      if (key === 'l' && host) {
+        event.preventDefault();
+        host.focus();
+        return;
+      }
+      if (key === 'r') {
+        event.preventDefault();
+        window.location.reload();
+        return;
+      }
+      if (event.key === '[' || event.key === ']') {
+        event.preventDefault();
+        const forward = event.key === ']';
+        if (window.__linuxdo_desktop_site_page) {
+          invoke('navigate_history', { forward }).catch(console.error);
+        } else if (forward) {
+          window.history.forward();
+        } else {
+          window.history.back();
+        }
+        return;
+      }
+    }
+    if (!mod &&
         [' ', 'ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End'].includes(event.key)) {
       cancelScrollRestore();
     }
@@ -298,6 +324,9 @@
             <button id="refresh" type="button" aria-label="刷新" title="刷新">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 8.5A7.5 7.5 0 1 0 20 13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M19 4.5v4h-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
             </button>
+            <button id="open-external" type="button" aria-label="在浏览器中打开" title="在浏览器中打开">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 5h5v5m0-5-9 9M19 13v5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
             <select id="site" aria-label="选择站点" title="选择站点">
             </select>
             <select id="theme" aria-label="主题模式" title="主题模式">
@@ -319,6 +348,9 @@
     const openHome = shadow.getElementById('open-site-home');
     retryLoad.addEventListener('click', () => window.location.reload());
     openHome.addEventListener('click', () => window.location.assign(window.__linuxdo_desktop_site));
+    shadow.getElementById('open-external').addEventListener('click', () => {
+      window.open(window.location.href, '_blank', 'noopener');
+    });
     const messages = new Map();
     let noticeTimer;
     window.__linuxdo_desktop_notice = (kind, message) => {

@@ -362,6 +362,7 @@ fn apply_site_settings(
 
 pub(super) fn preload(app: &AppHandle) {
     let app = app.clone();
+    const MAX_PRELOAD_SITES: usize = 2;
     let sites: Vec<_> = {
         let shared = app.state::<SharedState>();
         let state = shared.lock().unwrap();
@@ -374,6 +375,7 @@ pub(super) fn preload(app: &AppHandle) {
             .filter(|&site| {
                 state.active != site && state.sites.preload.contains(&site.persist_key())
             })
+            .take(MAX_PRELOAD_SITES)
             .collect()
     };
     tauri::async_runtime::spawn(async move {
