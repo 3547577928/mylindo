@@ -13,15 +13,16 @@ concurrency:
 jobs:
   version:
     if: github.event_name != 'pull_request'
-    needs: verify
+    needs: [quality, verify]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     outputs:
       version: ${{ steps.next.outputs.version }}
       tag: ${{ steps.next.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
       - id: next
@@ -34,6 +35,18 @@ jobs:
 
           for attempt in {1..5}; do
             git fetch origin --tags
+            expected_message="Build ${GITHUB_RUN_ID}, attempt ${GITHUB_RUN_ATTEMPT}"
+            while IFS='|' read -r existing_tag message; do
+              if [[ "$message" == "$expected_message" ]]; then
+                version="${existing_tag#v}"
+                tag="$existing_tag"
+                echo "version=${version}" >> "$GITHUB_OUTPUT"
+                echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+                echo "Reusing ${tag}"
+                exit 0
+              fi
+            done < <(git tag --list 'v0.0.*' --format='%(refname:short)|%(contents:subject)')
+
             tags=$(git tag --list 'v0.0.*' --sort=-version:refname)
             next=1
             while IFS= read -r tag; do
@@ -45,7 +58,7 @@ jobs:
 
             version="0.0.${next}"
             tag="v${version}"
-            git tag -a "$tag" -m "Build ${GITHUB_RUN_ID}, attempt ${GITHUB_RUN_ATTEMPT}"
+            git tag -a "$tag" -m "$expected_message"
             if git push origin "refs/tags/${tag}"; then
               echo "version=${version}" >> "$GITHUB_OUTPUT"
               echo "tag=${tag}" >> "$GITHUB_OUTPUT"
@@ -58,32 +71,58 @@ jobs:
           echo 'Could not reserve a release version.' >&2
           exit 1
 
+  quality:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: rustfmt
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - run: npm test
+      - run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
+
   verify:
     strategy:
       fail-fast: false
       matrix:
-        platform: [macos-latest, windows-latest, ubuntu-22.04]
+        include:
+          - platform: macos-latest
+            toolchain: stable
+          - platform: windows-latest
+            toolchain: stable
+          - platform: ubuntu-22.04
+            toolchain: stable
+          - platform: ubuntu-22.04
+            toolchain: "1.90"
     runs-on: ${{ matrix.platform }}
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          components: rustfmt, clippy
-      - uses: swatinem/rust-cache@v2
+          toolchain: ${{ matrix.toolchain }}
+          components: clippy
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "./src-tauri -> target"
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - run: npm test
-      - run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
       - run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
 
@@ -106,8 +145,11 @@ jobs:
             args: "--bundles nsis,msi"
 
     runs-on: ${{ matrix.platform }}
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install dependencies (ubuntu only)
         if: matrix.platform == 'ubuntu-22.04'
@@ -116,17 +158,18 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
 
       - name: Rust cache
-        uses: swatinem/rust-cache@v2
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "./src-tauri -> target"
 
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: npm
@@ -148,7 +191,7 @@ jobs:
           '
 
       - name: Build the app
-        uses: tauri-apps/tauri-action@v0
+        uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
