@@ -19,6 +19,8 @@
   "windows": ["main", "juejin", "v2ex", "nodeseek", "segmentfault"],
   "permissions": [
     "allow-navigate-history",
+    "allow-switch-site",
+    "allow-open-current-page-in-browser",
     "allow-set-theme-mode",
     "allow-report-page-theme",
     "allow-report-site-url"

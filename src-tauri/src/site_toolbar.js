@@ -139,7 +139,7 @@
     host.id = '__linuxdo_desktop_toolbar';
     // Anchored to the bottom so the sites' own top navigation bars stay
     // visible and clickable; both child pills position within this host.
-    host.style.cssText = 'position:fixed !important;bottom:16px !important;left:0 !important;right:0 !important;height:46px !important;z-index:2147483647 !important;pointer-events:none !important;visibility:visible !important;opacity:1 !important;';
+    host.style.cssText = 'position:fixed !important;bottom:14px !important;left:0 !important;right:0 !important;height:48px !important;z-index:2147483647 !important;pointer-events:none !important;visibility:visible !important;opacity:1 !important;';
     host.style.setProperty('display', 'block', 'important');
     host.tabIndex = -1;
     const shadow = host.attachShadow({ mode: 'closed' });
@@ -148,77 +148,140 @@
         :host {
           all: initial;
           color-scheme: light;
-          --surface: #fff;
-          --glass-tint: rgba(255, 255, 255, .52);
-          --glass-border: rgba(53, 65, 85, .16);
-          --glass-highlight: rgba(255, 255, 255, .72);
-          --glass-shadow: rgba(20, 28, 40, .16);
-          --control-fill: rgba(255, 255, 255, .28);
-          --foreground: #273142;
-          --muted: #4e5b6e;
-          --hover-fill: rgba(40, 77, 120, .10);
-          --active-fill: rgba(40, 77, 120, .18);
+          --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", system-ui, sans-serif;
+          --r-pill: 14px;
+          --r-ctl: 9px;
+          --ease: cubic-bezier(.2, .8, .2, 1);
+          --dur: 140ms;
+          --accent: #0b6fd4;
+          --accent-soft: rgba(11, 111, 212, .14);
+          --focus: rgba(11, 111, 212, .34);
+
+          --surface: #ffffff;
+          --glass: rgba(255, 255, 255, .72);
+          --glass-border: rgba(15, 23, 42, .10);
+          --glass-highlight: rgba(255, 255, 255, .85);
+          --glass-shadow: rgba(15, 23, 42, .16);
+          --control-fill: rgba(15, 23, 42, .05);
+          --foreground: #1d1d1f;
+          --muted: #5d6168;
+          --hover-fill: rgba(15, 23, 42, .07);
+          --active-fill: rgba(15, 23, 42, .12);
+          --chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M3 4.75 6 7.75 9 4.75' fill='none' stroke='%235d6168' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
         }
         :host([data-theme="dark"]) {
           color-scheme: dark;
-          --surface: #1a1a1a;
-          --glass-tint: rgba(25, 26, 30, .56);
-          --glass-border: rgba(255, 255, 255, .19);
-          --glass-highlight: rgba(255, 255, 255, .14);
-          --glass-shadow: rgba(0, 0, 0, .36);
-          --control-fill: rgba(255, 255, 255, .07);
-          --foreground: #f0f2f6;
-          --muted: #c4ccd8;
-          --hover-fill: rgba(255, 255, 255, .11);
-          --active-fill: rgba(255, 255, 255, .19);
+          --accent: #3d8bfd;
+          --accent-soft: rgba(61, 139, 253, .22);
+          --focus: rgba(61, 139, 253, .42);
+
+          --surface: #1f2023;
+          --glass: rgba(31, 32, 35, .72);
+          --glass-border: rgba(255, 255, 255, .12);
+          --glass-highlight: rgba(255, 255, 255, .10);
+          --glass-shadow: rgba(0, 0, 0, .45);
+          --control-fill: rgba(255, 255, 255, .08);
+          --foreground: #f2f3f5;
+          --muted: #b4b8c0;
+          --hover-fill: rgba(255, 255, 255, .10);
+          --active-fill: rgba(255, 255, 255, .17);
+          --chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M3 4.75 6 7.75 9 4.75' fill='none' stroke='%23b4b8c0' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
         }
-        .address, .toolbar {
+
+        /* ---------- Glass surfaces ---------- */
+        .address, .toolbar, .site-tabs:not(:empty) {
           border: 1px solid var(--glass-border);
-          border-radius: 14px;
-          background: var(--surface);
-          box-shadow: inset 0 1px 0 var(--glass-highlight), 0 3px 12px var(--glass-shadow);
+          border-radius: var(--r-pill);
+          background: var(--glass);
+          -webkit-backdrop-filter: blur(22px) saturate(180%);
+          backdrop-filter: blur(22px) saturate(180%);
+          box-shadow: inset 0 1px 0 var(--glass-highlight),
+            0 8px 24px var(--glass-shadow),
+            0 1px 2px rgba(15, 23, 42, .08);
         }
+
         .bar {
           box-sizing: border-box;
           width: 100%;
-          height: 46px;
-          padding: 0 18px;
+          height: 48px;
+          padding: 0 16px;
           display: flex;
           align-items: center;
           gap: 12px;
           pointer-events: none;
+          font-family: var(--font);
         }
-        .spacer {
+
+        /* ---------- Site tabs ---------- */
+        .site-tabs {
           flex: 1 1 0;
           min-width: 0;
-        }
-        .address {
-          box-sizing: border-box;
-          flex: 0 1 480px;
-          min-width: 140px;
-          height: 46px;
           display: flex;
           align-items: center;
-          gap: 10px;
+          gap: 2px;
+          overflow-x: auto;
+          padding: 5px;
+          pointer-events: auto;
+          scrollbar-width: none;
+        }
+        .site-tabs::-webkit-scrollbar { display: none; }
+        .site-tabs:empty { pointer-events: none; }
+        .site-tabs button {
+          display: block;
+          flex: 0 0 auto;
+          width: auto;
+          max-width: 148px;
+          height: 34px;
+          padding: 0 12px;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+          border: 0;
+          border-radius: var(--r-ctl);
+          background: transparent;
+          color: var(--muted);
+          font: 500 13px/1 var(--font);
+          transition: background var(--dur) var(--ease), color var(--dur) var(--ease);
+        }
+        .site-tabs button:hover { background: var(--hover-fill); color: var(--foreground); }
+        .site-tabs button:active { background: var(--active-fill); }
+        .site-tabs button[aria-current="true"] {
+          background: var(--accent-soft);
+          color: var(--accent);
+          font-weight: 600;
+        }
+
+        /* ---------- Address pill ---------- */
+        .address {
+          box-sizing: border-box;
+          flex: 0 1 500px;
+          min-width: 150px;
+          height: 44px;
+          display: flex;
+          align-items: center;
+          gap: 9px;
           padding: 0 14px;
           color: var(--muted);
           pointer-events: auto;
+          transition: border-color var(--dur) var(--ease), box-shadow var(--dur) var(--ease);
         }
+        .address:hover { border-color: rgba(15, 23, 42, .18); }
+        :host([data-theme="dark"]) .address:hover { border-color: rgba(255, 255, 255, .22); }
         .address:focus-within {
-          outline: 2px solid #3274d9;
-          outline-offset: 1px;
+          border-color: var(--accent);
+          box-shadow: inset 0 1px 0 var(--glass-highlight),
+            0 0 0 3px var(--focus),
+            0 8px 24px var(--glass-shadow);
         }
-        :host([data-compact]:not([data-address-open])) .address {
-          display: none;
-        }
+        :host([data-compact]:not([data-address-open])) .address { display: none; }
         :host([data-compact][data-address-open]) .address {
           position: absolute;
           top: -54px;
           left: 50%;
           transform: translateX(-50%);
-          width: min(480px, calc(100% - 36px));
+          width: min(500px, calc(100% - 36px));
         }
-        .address svg { flex: 0 0 16px; width: 16px; height: 16px; }
+        .address svg { flex: 0 0 16px; width: 16px; height: 16px; opacity: .8; }
         .address input {
           box-sizing: border-box;
           width: 100%;
@@ -231,8 +294,12 @@
           color: var(--foreground);
           text-align: center;
           text-overflow: ellipsis;
-          font: 13px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+          font: 500 13px/1 var(--font);
+          font-variant-numeric: tabular-nums;
         }
+        .address input::selection { background: var(--accent-soft); }
+
+        /* ---------- Navigation cluster ---------- */
         .toolbar-wrap {
           flex: 1 1 0;
           min-width: max-content;
@@ -244,10 +311,16 @@
           pointer-events: auto;
           display: flex;
           align-items: center;
-          gap: 6px;
+          gap: 2px;
           width: max-content;
           padding: 5px;
-          font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+        }
+        .divider {
+          flex: none;
+          width: 1px;
+          height: 20px;
+          margin: 0 5px;
+          background: var(--glass-border);
         }
         button {
           flex: 0 0 34px;
@@ -257,39 +330,88 @@
           place-items: center;
           padding: 0;
           border: 0;
-          border-radius: 8px;
+          border-radius: var(--r-ctl);
           color: var(--foreground);
           background: transparent;
           cursor: pointer;
-          font: 20px/1 -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+          font: 20px/1 var(--font);
+          transition: background var(--dur) var(--ease), transform var(--dur) var(--ease),
+            opacity var(--dur) var(--ease);
         }
         button:hover { background: var(--hover-fill); }
-        button:disabled { opacity: .4; cursor: default; background: transparent; }
+        button:active { background: var(--active-fill); transform: scale(.93); }
+        button:disabled { opacity: .34; cursor: default; background: transparent; transform: none; }
+        button:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--focus); }
         :host([data-hidden]) .bar { display: none; }
-        #notice {
-          position: absolute; right: 20px; bottom: 56px; max-width: min(36rem, 85vw);
-          padding: 8px 12px; border-radius: 8px; border: 1px solid var(--glass-border);
-          background: var(--surface); color: var(--fg, CanvasText); font: 13px system-ui, sans-serif;
-        }
-        #notice[hidden] { display: none; }
-        #notice button { pointer-events: auto; margin-left: 8px; }
-        button:active { background: var(--active-fill); }
-        button:focus-visible { outline: 2px solid #3274d9; outline-offset: 1px; }
+        svg { width: 19px; height: 19px; display: block; }
+
         select {
           box-sizing: border-box;
-          width: 114px;
+          appearance: none;
+          -webkit-appearance: none;
           height: 34px;
           margin: 0;
-          padding: 0 8px;
-          border: 1px solid var(--glass-border);
-          border-radius: 8px;
+          padding: 0 26px 0 10px;
+          border: 0;
+          border-radius: var(--r-ctl);
           color: var(--foreground);
-          background: var(--control-fill);
+          background-color: transparent;
+          background-image: var(--chevron);
+          background-repeat: no-repeat;
+          background-position: right 8px center;
+          background-size: 12px 12px;
           cursor: pointer;
-          font: 13px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+          font: 500 13px/1 var(--font);
+          transition: background-color var(--dur) var(--ease);
         }
-        select:focus-visible { outline: 2px solid #3274d9; outline-offset: 1px; }
-        svg { width: 20px; height: 20px; display: block; }
+        select:hover { background-color: var(--hover-fill); }
+        select:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--focus); }
+        #site { width: 118px; }
+        #theme { width: 104px; }
+        select[hidden] { display: none; }
+
+        /* ---------- Notice toast ---------- */
+        #notice {
+          position: absolute;
+          right: 18px;
+          bottom: 60px;
+          max-width: min(36rem, 85vw);
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          padding: 9px 10px 9px 14px;
+          border: 1px solid var(--glass-border);
+          border-radius: 12px;
+          background: var(--glass);
+          -webkit-backdrop-filter: blur(22px) saturate(180%);
+          backdrop-filter: blur(22px) saturate(180%);
+          box-shadow: 0 10px 30px var(--glass-shadow);
+          color: var(--foreground);
+          font: 500 13px/1.4 var(--font);
+          pointer-events: auto;
+          animation: rise var(--dur) var(--ease);
+        }
+        #notice[hidden] { display: none; }
+        #notice button {
+          flex: none;
+          width: auto;
+          height: 26px;
+          padding: 0 10px;
+          border-radius: 7px;
+          background: var(--control-fill);
+          color: var(--foreground);
+          font: 500 12px/1 var(--font);
+        }
+        #notice button:hover { background: var(--hover-fill); }
+        #notice button[hidden] { display: none; }
+
+        @keyframes rise {
+          from { opacity: 0; transform: translateY(6px); }
+          to { opacity: 1; transform: none; }
+        }
+        @media (prefers-reduced-motion: reduce) {
+          * { transition-duration: 1ms !important; animation-duration: 1ms !important; }
+        }
       </style>
       <div id="notice" hidden>
         <span id="notice-text" role="status"></span>
@@ -297,7 +419,7 @@
         <button id="open-site-home" type="button" hidden>站点首页</button>
       </div>
       <div class="bar">
-        <div class="spacer" aria-hidden="true"></div>
+        <div id="site-tabs" class="site-tabs" role="group" aria-label="已打开的站点"></div>
         <div class="address">
           <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M3 12h18M12 3c5 5 5 13 0 18-5-5-5-13 0-18Z" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
           <input id="address" type="text" readonly aria-label="当前网页网址" spellcheck="false" />
@@ -313,9 +435,11 @@
             <button id="refresh" type="button" aria-label="刷新" title="刷新">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 8.5A7.5 7.5 0 1 0 20 13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M19 4.5v4h-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
             </button>
+            <span class="divider" aria-hidden="true"></span>
             <button id="open-external" type="button" aria-label="在浏览器中打开" title="在浏览器中打开">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 5h5v5m0-5-9 9M19 13v5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
             </button>
+            <span class="divider" aria-hidden="true"></span>
             <select id="site" aria-label="选择站点" title="选择站点">
             </select>
             <select id="theme" aria-label="主题模式" title="主题模式">
@@ -335,10 +459,18 @@
     const noticeText = shadow.getElementById('notice-text');
     const retryLoad = shadow.getElementById('retry-load');
     const openHome = shadow.getElementById('open-site-home');
+    const openExternal = shadow.getElementById('open-external');
     retryLoad.addEventListener('click', () => window.location.reload());
     openHome.addEventListener('click', () => window.location.assign(window.__linuxdo_desktop_site));
-    shadow.getElementById('open-external').addEventListener('click', () => {
-      window.open(window.location.href, '_blank', 'noopener');
+    openExternal.addEventListener('click', () => {
+      if (window.__linuxdo_desktop_site_page) {
+        window.__linuxdo_desktop_notice('external', null);
+        invoke('open_current_page_in_browser').catch(() => {
+          window.__linuxdo_desktop_notice('external', '无法打开当前页面，请重试。');
+        });
+      } else {
+        window.open(window.location.href, '_blank', 'noopener');
+      }
     });
     const messages = new Map();
     let noticeTimer;
@@ -366,10 +498,21 @@
     syncBrowserHistory();
     const refresh = shadow.getElementById('refresh');
     const site = shadow.getElementById('site');
+    const siteTabs = shadow.getElementById('site-tabs');
     theme = shadow.getElementById('theme');
     theme.hidden = !window.__linuxdo_desktop_site_page;
     const address = shadow.getElementById('address');
     let selectedSite = '';
+    const switchSite = (url) => {
+      if (!url || url === window.__linuxdo_desktop_site) return;
+      if (window.__linuxdo_desktop_site_page) {
+        invoke('switch_site', { url }).catch(() => {
+          window.__linuxdo_desktop_notice('site', '站点切换失败，请重试。');
+        });
+      } else {
+        window.__linuxdo_desktop_notice('site', '请通过应用菜单「站点」切换站点。');
+      }
+    };
     window.__linuxdo_desktop_refresh_sites = () => {
       const placeholder = document.createElement('option');
       placeholder.value = '';
@@ -385,6 +528,16 @@
       }
       selectedSite = window.__linuxdo_desktop_site_page ? window.__linuxdo_desktop_site : '';
       site.value = selectedSite;
+      siteTabs.replaceChildren();
+      for (const { url, title } of window.__linuxdo_desktop_opened_sites ?? []) {
+        const tab = document.createElement('button');
+        tab.type = 'button';
+        tab.title = title;
+        tab.textContent = title;
+        tab.setAttribute('aria-current', String(url === window.__linuxdo_desktop_site));
+        tab.addEventListener('click', () => switchSite(url));
+        siteTabs.append(tab);
+      }
     };
     window.__linuxdo_desktop_refresh_sites();
 
@@ -523,7 +676,7 @@
       event.stopPropagation();
       if (event.key === 'Escape') address.blur();
     });
-    for (const control of [back, forward, refresh, site, theme, address]) {
+    for (const control of [back, forward, refresh, openExternal, site, siteTabs, theme, address]) {
       control.addEventListener('mousedown', stop);
       control.addEventListener('click', stop);
     }
@@ -542,10 +695,8 @@
     site.addEventListener('change', (event) => {
       event.stopPropagation();
       const target = site.value;
-      // Rust cancels cross-site navigations and reveals another window. This
-      // document is kept alive, so restore the selection immediately.
       site.value = selectedSite;
-      if (target !== selectedSite) window.location.assign(target);
+      switchSite(target);
     });
     theme.addEventListener('change', async (event) => {
       event.stopPropagation();

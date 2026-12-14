@@ -5,9 +5,26 @@ use std::{
 
 #[cfg(target_os = "macos")]
 use objc2_web_kit::WKWebView;
-use tauri::{async_runtime, Manager, WebviewWindow};
+use tauri::{async_runtime, AppHandle, Manager, Url, WebviewWindow};
 
 use crate::{site_settings, sync_settings_warning, Site};
+
+#[tauri::command]
+pub(super) async fn switch_site(app: AppHandle, url: Url) -> Result<(), String> {
+    let ui = app.clone();
+    let (send, receive) = tokio::sync::oneshot::channel();
+    app.run_on_main_thread(move || {
+        let result = site_settings::locate(&ui, &url)
+            .ok_or_else(|| "该站点不可用".to_owned())
+            .and_then(|site| {
+                crate::windows::reveal_site_window(&ui, site, None)
+                    .map_err(|error| error.to_string())
+            });
+        let _ = send.send(result);
+    })
+    .map_err(|error| error.to_string())?;
+    receive.await.map_err(|_| "窗口未响应".to_owned())?
+}
 
 #[tauri::command]
 pub(super) fn navigate_history(window: WebviewWindow, forward: bool) -> Result<(), String> {
@@ -70,7 +87,7 @@ pub(super) fn refresh_site_controls(window: WebviewWindow, restored: Option<bool
             == site
     {
         if restored == Some(true) {
-            crate::refresh_window_site_options(&window);
+            crate::windows::refresh_window_site_options(&window);
         }
         sync_history_controls(&window);
         sync_settings_warning(&window);

@@ -37,6 +37,7 @@ pub(super) struct SiteInput {
 pub(super) struct SiteSettingsView<'a> {
     custom: &'a [CustomSite],
     built_in: Vec<(String, &'static str)>,
+    removed_built_in: Vec<(String, &'static str)>,
     preload: &'a BTreeSet<String>,
     preload_enabled: bool,
 }
@@ -85,18 +86,28 @@ impl SiteSettings {
     }
 
     pub fn toolbar_options(&self) -> String {
-        let options: Vec<_> = self
-            .all()
-            .map(|site| serde_json::json!({"title": self.title(site), "url": self.home(site)}))
-            .collect();
-        serde_json::to_string(&options).expect("serializable site options")
+        self.toolbar_items(self.all())
     }
 
-    pub fn from_saved(value: Option<&serde_json::Value>) -> Self {
+    pub fn toolbar_tabs(&self, opened: &[Site]) -> String {
+        self.toolbar_items(opened.iter().copied().filter(|&site| self.contains(site)))
+    }
+
+    fn toolbar_items(&self, sites: impl Iterator<Item = Site>) -> String {
+        let items: Vec<_> = sites
+            .map(|site| serde_json::json!({"title": self.title(site), "url": self.home(site)}))
+            .collect();
+        serde_json::to_string(&items).expect("serializable site options")
+    }
+
+    pub fn from_saved(value: Option<&serde_json::Value>) -> Result<Self, String> {
         let Some(value) = value else {
-            return Self::default();
+            return Ok(Self::default());
         };
-        let mut settings: Self = serde_json::from_value(value.clone()).unwrap_or_default();
+        // A malformed value must not fall back to defaults: the caller keeps
+        // the original file and disables saving for this session instead.
+        let mut settings: Self =
+            serde_json::from_value(value.clone()).map_err(|error| format!("sites: {error}"))?;
         let mut ids = BTreeSet::new();
         let mut origins = BTreeSet::new();
         settings.custom.retain(|site| {
@@ -114,7 +125,7 @@ impl SiteSettings {
                 .removed_built_in
                 .remove(&Site::LinuxDo.persist_key());
         }
-        settings
+        Ok(settings)
     }
 
     fn configure(
@@ -126,15 +137,15 @@ impl SiteSettings {
     ) -> Result<Self, String> {
         let mut updated = Self {
             next_id: self.next_id,
-            removed_built_in: self
-                .removed_built_in
-                .union(&removed_built_in)
+            // The editor submits the complete set, so saving without a key
+            // restores that built-in site.
+            removed_built_in: removed_built_in
+                .into_iter()
                 .filter(|key| {
                     Site::all()
                         .into_iter()
-                        .any(|site| site.persist_key() == **key)
+                        .any(|site| site.persist_key() == *key)
                 })
-                .cloned()
                 .collect(),
             preload_enabled: enabled,
             ..Self::default()
@@ -149,9 +160,9 @@ impl SiteSettings {
                 .url
                 .trim()
                 .parse()
-                .map_err(|_| "请输入完整的 HTTPS 或 HTTP 网址。")?;
+                .map_err(|_| "请输入完整的 HTTPS 网址。")?;
             if !valid_url(&url) {
-                return Err("请输入有效的非内置站点网址，且网址不能包含登录凭据。".into());
+                return Err("请输入有效的非内置 HTTPS 网址，且网址不能包含登录凭据。".into());
             }
             if !origins.insert(url.origin().ascii_serialization()) {
                 return Err("同一网站来源只能添加一次。".into());
@@ -188,7 +199,9 @@ fn valid_url(url: &Url) -> bool {
             byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'[' | b']' | b':')
         })
     });
-    matches!(url.scheme(), "https" | "http")
+    // HTTPS only: a plain-HTTP origin would receive the same remote IPC
+    // permissions, so a man-in-the-middle could drive the toolbar commands.
+    url.scheme() == "https"
         && safe_host
         && url.username().is_empty()
         && url.password().is_none()
@@ -223,7 +236,7 @@ pub(super) fn allow_toolbar(app: &AppHandle, custom: &CustomSite) -> tauri::Resu
         "local": false,
         "windows": [label],
         "remote": {"urls": [format!("{}/*", custom.url.origin().ascii_serialization())]},
-        "permissions": ["allow-navigate-history", "allow-set-theme-mode", "allow-report-page-theme", "allow-report-site-url"]
+        "permissions": ["allow-navigate-history", "allow-switch-site", "allow-open-current-page-in-browser", "allow-set-theme-mode", "allow-report-page-theme", "allow-report-site-url"]
     }).to_string())
 }
 
@@ -254,6 +267,11 @@ fn view(state: &AppState) -> SiteSettingsView<'_> {
         built_in: Site::all()
             .into_iter()
             .filter(|&site| state.sites.contains(site))
+            .map(|site| (site.persist_key(), site.title()))
+            .collect(),
+        removed_built_in: Site::all()
+            .into_iter()
+            .filter(|&site| !state.sites.contains(site))
             .map(|site| (site.persist_key(), site.title()))
             .collect(),
         preload: &state.sites.preload,
@@ -297,8 +315,10 @@ fn apply_site_settings(
         return Err("设置文件当前无法保存，请先检查应用数据目录。".into());
     }
     let shared = app.state::<SharedState>();
-    let (updated, added, removed, active, mode) = {
-        let mut state = shared.lock().unwrap();
+    // Phase 1 - validate and compute the next configuration without touching
+    // shared state. Nothing below can leave the app half-updated.
+    let (updated, added, removed, active) = {
+        let state = shared.lock().unwrap();
         let updated = state
             .sites
             .configure(custom, removed_built_in, preload, preload_enabled)?;
@@ -313,34 +333,33 @@ fn apply_site_settings(
             .all()
             .filter(|&site| !updated.contains(site))
             .collect();
-        // Runtime permissions survive for the process lifetime. A failed edit
-        // must never make an already granted window label reusable.
-        state.sites.next_id = updated.next_id;
-        (updated, added, removed, state.active, state.theme_mode)
+        (updated, added, removed, state.active)
     };
+    // Phase 2 - grant runtime permissions for new sites. Capabilities cannot
+    // be revoked, so an id that was granted must never be reused by a failed
+    // edit; bump next_id up front even if a later step fails.
     for item in &added {
         allow_toolbar(&app, item).map_err(|error| error.to_string())?;
     }
+    shared.lock().unwrap().sites.next_id = updated.next_id;
     let next_active = if updated.contains(active) {
         active
     } else {
         updated.all().next().expect("at least one site")
     };
-    let previous = std::mem::replace(&mut shared.lock().unwrap().sites, updated);
+    // Phase 3 - reveal the replacement window before committing. If this
+    // fails nothing has changed except the harmless next_id bump.
     if next_active != active {
-        if let Err(error) = crate::reveal_site_window(&app, next_active, None) {
-            let mut state = shared.lock().unwrap();
-            state.sites = previous;
-            state.active = active;
-            return Err(error.to_string());
-        }
-        if let Some(window) = app.get_webview_window(LABEL) {
-            let _ = window.set_focus();
-        }
+        crate::windows::reveal_site_window(&app, next_active, None)
+            .map_err(|error| error.to_string())?;
     }
-    {
+    // Phase 4 - commit. Only infallible in-memory assignments remain.
+    shared.lock().unwrap().sites = updated;
+    let mode = {
         let mut state = shared.lock().unwrap();
         state.active = next_active;
+        let mode = state.theme_mode;
+        state.opened_sites.retain(|site| !removed.contains(site));
         for site in &removed {
             state.site_urls.remove(site);
             state.scroll_positions.remove(site);
@@ -348,14 +367,26 @@ fn apply_site_settings(
             state.dark_pages.remove(site);
             state.preloading.remove(site);
         }
-        crate::save_settings(&app, &mut state)?;
-    }
+        // A failed schedule only means the write is retried later or on exit;
+        // the in-memory settings are already authoritative.
+        let _ = crate::save_settings(&app, &mut state);
+        mode
+    };
     for site in removed {
         if let Some(window) = app.get_webview_window(&site.label()) {
             let _ = window.destroy();
         }
     }
-    crate::build_app_menu(&app, next_active, mode).map_err(|error| error.to_string())?;
+    // The menu is a projection of state; a failure to rebuild it must not
+    // report the whole save as failed.
+    if let Err(error) = crate::menu::build_app_menu(&app, next_active, mode) {
+        eprintln!("Could not rebuild app menu: {error}");
+    }
+    if next_active != active {
+        if let Some(window) = app.get_webview_window(LABEL) {
+            let _ = window.set_focus();
+        }
+    }
     crate::refresh_site_options(&app);
     Ok(get_site_settings(app))
 }
@@ -385,7 +416,8 @@ pub(super) fn preload(app: &AppHandle) {
             let (ready, wait) = tokio::sync::oneshot::channel();
             if app
                 .run_on_main_thread(move || {
-                    if crate::EXIT_CAPTURE.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                    if crate::windows::EXIT_CAPTURE.load(std::sync::atomic::Ordering::Acquire) == 0
+                    {
                         let enabled = {
                             let shared = ui.state::<SharedState>();
                             let state = shared.lock().unwrap();
@@ -401,14 +433,14 @@ pub(super) fn preload(app: &AppHandle) {
                                 .insert(site);
                             let url =
                                 crate::resume_url(&ui, site).unwrap_or_else(|| home(&ui, site));
-                            match crate::build_site_window(
+                            match crate::windows::build_site_window(
                                 &ui,
                                 site,
                                 url,
-                                crate::visible_window_origin(&ui),
+                                crate::windows::visible_window_origin(&ui),
                                 true,
                             ) {
-                                Ok(_) => crate::log_site_window_count(&ui),
+                                Ok(_) => crate::windows::log_site_window_count(&ui),
                                 Err(error) => {
                                     ui.state::<SharedState>()
                                         .lock()
@@ -463,7 +495,7 @@ mod tests {
             )
             .unwrap();
         let saved = serde_json::json!({ "sites": sites, "active": key });
-        let state = crate::settings::settings_from_json(&saved);
+        let state = crate::settings::settings_from_json(&saved).unwrap();
         assert_eq!(state.active, Site::Juejin);
         assert!(!state.sites.contains(Site::LinuxDo));
         assert!(!state.sites.preload.contains(&key));
@@ -477,7 +509,9 @@ mod tests {
             .sites
             .configure(Vec::new(), BTreeSet::new(), BTreeSet::new(), false)
             .unwrap();
-        assert!(!updated.contains(Site::LinuxDo));
+        // Saving without the key restores the built-in site.
+        assert!(updated.contains(Site::LinuxDo));
+        assert!(updated.removed_built_in.is_empty());
         assert!(updated
             .configure(
                 Vec::new(),
@@ -505,7 +539,7 @@ mod tests {
             "site_urls": { (key.clone()): "https://example.org/forum/topic" },
             "scroll_positions": { (key.clone()): 480 }
         });
-        let state = crate::settings::settings_from_json(&saved);
+        let state = crate::settings::settings_from_json(&saved).unwrap();
         assert_eq!(state.active, Site::Custom(id));
         assert_eq!(state.scroll_positions[&state.active], 480);
         assert!(state.sites.preload_enabled && state.sites.preload.contains(&key));
@@ -548,6 +582,7 @@ mod tests {
         assert!(edit("https://linux.do").is_err());
         assert!(edit("https://*.example.org").is_err());
         assert!(edit("https://alice:secret@example.org").is_err());
+        assert!(edit("http://plain.example.org").is_err());
         assert!(edit("file:///tmp/index.html").is_err());
         assert!(initial
             .configure(
@@ -560,5 +595,21 @@ mod tests {
                 false
             )
             .is_err());
+    }
+
+    #[test]
+    fn malformed_sites_are_reported_instead_of_resetting_to_defaults() {
+        let saved = serde_json::json!({ "sites": { "custom": "not a list" } });
+        assert!(crate::settings::settings_from_json(&saved).is_err());
+        assert!(
+            crate::settings::decode_settings(Ok(br#"{"sites":{"preload":7}}"#.to_vec())).is_err()
+        );
+        // Missing or partial sites objects still fall back to defaults.
+        assert!(crate::settings::decode_settings(Ok(b"{}".to_vec()))
+            .unwrap()
+            .sites
+            .all()
+            .next()
+            .is_some());
     }
 }

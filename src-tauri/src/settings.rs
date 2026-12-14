@@ -27,18 +27,24 @@ pub(super) fn decode_settings(bytes: std::io::Result<Vec<u8>>) -> Result<AppStat
     let value: serde_json::Value = match bytes {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string())?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(settings_from_json(&serde_json::Value::Null));
+            return Ok(default_settings());
         }
         Err(error) => return Err(error.to_string()),
     };
     if !value.is_object() {
         return Err("Settings must contain a JSON object".into());
     }
-    Ok(settings_from_json(&value))
+    settings_from_json(&value)
 }
 
-pub(super) fn settings_from_json(value: &serde_json::Value) -> AppState {
-    let sites = SiteSettings::from_saved(value.get("sites"));
+pub(super) fn default_settings() -> AppState {
+    settings_from_json(&serde_json::Value::Null).expect("default settings are valid")
+}
+
+/// Decode persisted state. A malformed `sites` value is an error rather than a
+/// silent reset, so the caller keeps the file and disables saving.
+pub(super) fn settings_from_json(value: &serde_json::Value) -> Result<AppState, String> {
+    let sites = SiteSettings::from_saved(value.get("sites"))?;
     let site_urls: std::collections::BTreeMap<Site, Url> = value
         .get("site_urls")
         .and_then(|v| v.as_object())
@@ -63,7 +69,7 @@ pub(super) fn settings_from_json(value: &serde_json::Value) -> AppState {
             Some((*site, u32::try_from(y).ok()?))
         })
         .collect();
-    AppState {
+    Ok(AppState {
         active: value
             .get("active")
             .and_then(|v| v.as_str())
@@ -89,9 +95,10 @@ pub(super) fn settings_from_json(value: &serde_json::Value) -> AppState {
         reading_revisions: Default::default(),
         sites,
         preloading: Default::default(),
+        opened_sites: Vec::new(),
         settings_dirty: false,
         settings_warning: None,
-    }
+    })
 }
 
 pub(super) fn settings_json(state: &AppState) -> String {

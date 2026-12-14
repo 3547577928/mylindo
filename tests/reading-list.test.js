@@ -36,3 +36,32 @@ test('out-of-order loads cannot replace the latest reading list or its status', 
   assert.equal(elements.entries.children.length, 1);
   assert.equal(elements.status.textContent, '');
 });
+
+test('segmented buttons switch the reading status filter', () => {
+  const makeElement = () => Object.assign(new EventTarget(), {
+    value: '', dataset: {}, children: [],
+    append() {}, replaceChildren(...children) { this.children = children; },
+  });
+  const elements = {
+    search: makeElement(), status: makeElement(), entries: makeElement(), filter: makeElement(),
+  };
+  elements.filter.value = 'all';
+  const segments = ['all', 'unread', 'read'].map((value) => {
+    const segment = Object.assign(new EventTarget(), { dataset: { filter: value } });
+    return segment;
+  });
+  const document = {
+    getElementById: (id) => elements[id],
+    createElement: makeElement,
+    querySelectorAll: () => segments,
+  };
+  const window = Object.assign(new EventTarget(), {
+    __TAURI_INTERNALS__: { invoke: () => new Promise(() => {}) },
+  });
+  vm.runInNewContext(script, { window, document, Event });
+  assert.equal(elements.filter.value, 'all');
+  segments[2].dispatchEvent(new Event('click'));
+  assert.equal(elements.filter.value, 'read');
+  segments[1].dispatchEvent(new Event('click'));
+  assert.equal(elements.filter.value, 'unread');
+});

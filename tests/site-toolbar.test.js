@@ -15,8 +15,10 @@ function createHarness() {
   const themeReports = [];
   const controlRefreshes = [];
   const historySteps = [];
+  const siteSwitches = [];
+  const browserOpens = [];
   let failNextTheme = false;
-  function newPage(path, initialOffset, { navigation, nativeHistory } = {}) {
+  function newPage(path, initialOffset, { navigation, nativeHistory, sitePage = true } = {}) {
     const window = new EventTarget();
     const document = new EventTarget();
     const location = { href: 'https://linux.do/' + path };
@@ -31,6 +33,8 @@ function createHarness() {
           return controls.get(id);
         },
       }),
+      attributes: {},
+      setAttribute(name, value) { this.attributes[name] = value; },
       toggleAttribute() {}, style: { setProperty() {} },
     });
     Object.assign(document, {
@@ -43,16 +47,19 @@ function createHarness() {
       window.dispatchEvent(Object.assign(new Event(type, { cancelable: true }), fields));
     Object.assign(window, {
       location, top: window, scrollY: 0, navigation, matchMedia: () => new EventTarget(),
+      open(url, target) { browserOpens.push({ url, target }); },
       history: {
         pushState(_state, _title, url) { location.href = url; },
         replaceState(_state, _title, url) { location.href = url; },
       },
-      __linuxdo_desktop_site_page: true,
+      __linuxdo_desktop_site_page: sitePage,
       __linuxdo_desktop_native_history: nativeHistory,
       __linuxdo_desktop_initial_scroll_url: initialOffset === undefined ? undefined : location.href,
       __TAURI_INTERNALS__: {
         async invoke(command, { url, scrollY, revision, dark, forward } = {}) {
           if (command === 'navigate_history') historySteps.push(forward);
+          if (command === 'switch_site') siteSwitches.push(url);
+          if (command === 'open_current_page_in_browser') browserOpens.push({ url: location.href });
           if (command === 'refresh_site_controls') controlRefreshes.push(location.href);
           if (command === 'report_page_theme') {
             themeReports.push(dark);
@@ -109,6 +116,8 @@ function createHarness() {
     themeReports,
     controlRefreshes,
     historySteps,
+    siteSwitches,
+    browserOpens,
     rejectNextUrl() { failNextUrl = true; },
     rejectNextTheme() { failNextTheme = true; },
   };
@@ -194,6 +203,49 @@ test('site selector reflects saved custom site changes on an existing page', () 
   page.window.__linuxdo_desktop_site_options = [linuxdo];
   page.window.__linuxdo_desktop_refresh_sites();
   assert.deepEqual(select.children.map(option => option.value), ['', linuxdo.url]);
+});
+
+test('opened sites stay visible in order and switching tabs leaves the current URL alone', () => {
+  const harness = createHarness();
+  const { controls, window, location } = harness.newPage('t/topic/123');
+  const select = controls.get('site');
+  const tabs = controls.get('site-tabs');
+  const linuxdo = { title: 'LinuxDo', url: 'https://linux.do/' };
+  const v2ex = { title: 'V2EX', url: 'https://www.v2ex.com/' };
+  window.__linuxdo_desktop_site = linuxdo.url;
+  window.__linuxdo_desktop_site_options = [linuxdo, v2ex];
+  window.__linuxdo_desktop_opened_sites = [linuxdo];
+  window.__linuxdo_desktop_refresh_sites();
+  assert.deepEqual(tabs.children.map(tab => tab.textContent), ['LinuxDo']);
+
+  select.value = v2ex.url;
+  select.dispatchEvent(new Event('change'));
+  window.__linuxdo_desktop_opened_sites = [linuxdo, v2ex];
+  window.__linuxdo_desktop_refresh_sites();
+  assert.deepEqual(tabs.children.map(tab => [tab.textContent, tab.attributes['aria-current']]), [
+    ['LinuxDo', 'true'], ['V2EX', 'false'],
+  ]);
+  tabs.children[0].dispatchEvent(new Event('click'));
+  tabs.children[1].dispatchEvent(new Event('click'));
+  assert.deepEqual(harness.siteSwitches, [v2ex.url, v2ex.url]);
+  assert.equal(location.href, 'https://linux.do/t/topic/123');
+});
+
+test('the external browser button uses the native command on configured site pages', () => {
+  const harness = createHarness();
+  const { controls, location } = harness.newPage('t/topic/123');
+  controls.get('open-external').dispatchEvent(new Event('click'));
+  assert.deepEqual(harness.browserOpens, [{ url: location.href }]);
+  assert.deepEqual(harness.historySteps, []);
+  assert.equal(location.href, 'https://linux.do/t/topic/123');
+});
+
+test('the external browser button keeps the new-window route for other origins', () => {
+  const harness = createHarness();
+  const { controls, location } = harness.newPage('latest', undefined, { sitePage: false });
+  location.href = 'https://example.org/article';
+  controls.get('open-external').dispatchEvent(new Event('click'));
+  assert.deepEqual(harness.browserOpens, [{ url: location.href, target: '_blank' }]);
 });
 
 test('save confirmation expires independently of settings and recovery notices', async () => {

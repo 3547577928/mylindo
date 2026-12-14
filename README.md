@@ -5,7 +5,9 @@ WebViews: [LinuxDo](https://linux.do/), 稀土掘金 (juejin.cn), V2EX,
 NodeSeek and SegmentFault 思否. The floating toolbar is anchored to the
 **bottom edge** with **返回**, **前进**, **刷新**, and a **选择站点** dropdown
 for switching between sites, so the sites' own top navigation bars stay
-visible and clickable. The dropdown shows the current site. The current URL
+visible and clickable. Open a site from the dropdown to add it to the tab strip
+at the bottom left. Click an open tab to return to its page. Tabs show the sites
+visited in the current session. The current URL
 appears at the bottom center in a read-only address field; focus it (or
 press `Cmd+L`) to select and copy the full URL. It updates on page
 navigation and SPA history changes without a polling timer. Navigation
@@ -27,8 +29,9 @@ spawn an app window: URLs on the five supported sites stay in the app (a
 juejin.cn post opens in the app window; a link to another supported site
 switches windows and loads there), while any other site goes to the system
 browser. Top-level navigations to other sites (articles, OAuth login
-redirects) still load in the app, and **在浏览器中打开当前页面**
-(`Cmd+Shift+E`) always hands the current page to the system browser.
+redirects) still load in the app. The toolbar browser button and
+**在浏览器中打开当前页面** (`Cmd+Shift+E`) open the current page in the system browser.
+Cross-site links open their exact destination, including home pages.
 
 Standard macOS menu shortcuts are wired up: `Cmd+R` 刷新, `Cmd+[` / `Cmd+]`
 返回/前进, `Cmd+L` 聚焦地址栏, `Cmd+Shift+B` 切换浮动工具栏,
@@ -44,11 +47,11 @@ and App menu items. `Cmd +/-/0` (and Ctrl+mouse wheel) zoom the page.
 
 用 **稍后读 → 保存当前页面**（`⌘⇧D`）保存跨站帖子，页面会短暂显示保存提示。用 `⌘⇧L` 打开稍后读，可搜索标题、筛选阅读状态、手动标记或移除条目。列表保存在应用数据目录的 `reading-list.json`。
 
-在 **站点 → 站点设置**（macOS 上按 `⌘,`）可添加、编辑和移除自定义站点。填写名称与完整的 HTTPS 或 HTTP 首页地址后保存，菜单和底部选择器会立即更新。自定义站点按协议、主机和端口匹配，建议填写网站跳转完成后的首页地址。
+在 **站点 → 站点设置**（macOS 上按 `⌘,`）可添加、编辑和移除自定义站点。填写名称与完整的 HTTPS 首页地址后保存，菜单和底部选择器会立即更新。出于安全考虑，自定义站点只接受 HTTPS 地址：HTTP 页面可被中间人篡改，而工具栏会向该来源开放导航、切站和主题等应用命令。自定义站点按协议、主机和端口匹配，建议填写网站跳转完成后的首页地址。
 
 在同一个设置窗口启用 **预加载** 并勾选常用站点。下次启动时，应用会先显示上次访问的站点，再逐个打开勾选站点的后台 WebView。首次切换可以复用已经打开的页面。预加载默认关闭，启用后会增加启动后的内存和网络用量。
 
-内置站点也可以点「移除」再保存。移除当前站点后，应用会切换到列表中的第一个剩余站点。请至少保留一个站点。
+内置站点也可以点「移除」再保存。移除当前站点后，应用会切换到列表中的第一个剩余站点。被移除的内置站点会保留在列表中并标记为「已移除」，点「恢复」后再保存即可找回。请至少保留一个站点。
 
 页面加载超时时可通过 **显示 → 刷新页面** 或 **打开当前站点首页** 恢复，也可以从 **站点** 菜单换到其他站点。阅读位置保存异常时，页面会显示提示，可通过 **显示 → 打开数据目录** 找到设置文件。
 
@@ -58,6 +61,8 @@ and App menu items. `Cmd +/-/0` (and Ctrl+mouse wheel) zoom the page.
 2. 在掘金列表点开通常另开窗口的帖子，确认帖子在当前站点窗口打开。依次后退、前进，确认返回原列表并重新进入同一篇帖子。
 3. 在长帖中滚动后立即按 `⌘Q`，然后重开。确认恢复到同一网址和最新滚动位置。切换到已访问的其他站点再切回，确认当前会话的页面和历史仍可使用。
 4. 打开稍后读，保存一篇帖子两次，确认只有一条记录。标记已读后退出并重开，确认状态仍然正确。
+5. 在站点内打开帖子，点击底部「在浏览器中打开」。确认系统浏览器打开该帖，应用仍停在原帖，后退一次仍返回原列表。
+6. 让目标站点停在一篇帖子，再从另一站点打开指向目标站首页的链接。确认落在目标站首页。另选一个停在帖子上的站点，用底部标签切换，确认回到原帖。
 
 Windows 和 Linux 构建也可用相同的站点、导航和稍后读流程做桌面检查。使用应用菜单中的快捷键和退出命令。PR 会在 macOS、Windows 和 Linux 运行自动检查。
 

@@ -4,117 +4,168 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>站点设置</title>
+  <link rel="stylesheet" href="theme.css">
   <style>
-    :root {
-      color-scheme: light dark;
-      font: 15px/1.5 system-ui, sans-serif;
-      --canvas: #e8e8ea;
-      --surface: rgba(255, 255, 255, .52);
-      --glass: rgba(255, 255, 255, .58);
-      --glass-border: rgba(66, 88, 120, .22);
-      --control: rgba(255, 255, 255, .46);
-      --hover: rgba(255, 255, 255, .75);
-      --foreground: #252527;
-      --muted: #59595e;
-      --accent: #245aa6;
-      --focus: #265db5;
-      --remove: #9e2944;
+    .app { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; height: 100%; }
+
+    /* ---------- Header ---------- */
+    header {
+      display: grid;
+      gap: 2px;
+      padding: 16px 22px 12px;
+      border-bottom: 1px solid var(--border);
+      background: var(--bar);
+      -webkit-backdrop-filter: blur(20px) saturate(180%);
+      backdrop-filter: blur(20px) saturate(180%);
     }
-    @media (prefers-color-scheme: dark) {
-      :root {
-        --canvas: #242426;
-        --surface: rgba(255, 255, 255, .07);
-        --glass: rgba(42, 42, 44, .65);
-        --glass-border: rgba(192, 210, 246, .23);
-        --control: rgba(219, 232, 255, .08);
-        --hover: rgba(219, 232, 255, .16);
-        --foreground: #f2f2f4;
-        --muted: #bebec4;
-        --accent: #345f9e;
-        --focus: #a1c6ff;
-        --remove: #ff9fb1;
-      }
+    header h1 { font-size: 17px; font-weight: 650; letter-spacing: -.01em; }
+    header p { color: var(--text-2); font-size: 12px; }
+
+    /* ---------- Body ---------- */
+    main { overflow-y: auto; padding: 16px 22px 20px; display: grid; gap: 14px; align-content: start; }
+    fieldset { min-width: 0; margin: 0; padding: 0; border: 0; display: grid; gap: 14px; }
+
+    .card { overflow: hidden; }
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 11px 14px;
+      border-bottom: 1px solid var(--border);
+      background: var(--surface-2);
     }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0; color: var(--foreground); font-size: 14px;
-      background: var(--canvas);
+    .card-head h2 { font-size: 13px; font-weight: 650; }
+    .card-head .hint { color: var(--text-3); font-size: 11.5px; }
+    .card-body { padding: 4px 14px; }
+    #custom > .row:last-child,
+    #built-in > .built-in-row:last-child { border-bottom: 0; }
+
+    /* Preload master switch */
+    .preference {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      align-items: center;
+      gap: 2px 16px;
+      padding: 12px 14px;
     }
-    form { height: 100vh; display: grid; grid-template-rows: minmax(0, 1fr) auto; }
-    main { overflow-y: auto; padding: 18px 22px; }
-    form { background: var(--glass); -webkit-backdrop-filter: blur(16px); backdrop-filter: blur(16px); }
-    fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
-    h2, p { margin: 0; }
-    h2 { font-size: 15px; font-weight: 650; }
-    .preference { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 2px 16px; }
-    .preference label { font-weight: 650; }
-    .preference p { grid-column: 1; color: var(--muted); font-size: 12px; }
-    #enabled {
-      appearance: none; grid-column: 2; grid-row: 1 / 3; margin: 0;
-      width: 34px; height: 20px; border-radius: 12px; cursor: pointer;
-      background: var(--muted); padding: 3px;
+    .preference label { font-size: 13px; font-weight: 600; }
+    .preference p { grid-column: 1; color: var(--text-2); font-size: 12px; line-height: 1.45; }
+    .preference .switch { grid-column: 2; grid-row: 1 / 3; }
+
+    /* Rows share one grid so columns line up across groups */
+    .row, .built-in-row, .group-heading {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 62px 62px;
+      align-items: center;
+      gap: 10px;
+      border-bottom: 1px solid var(--border);
     }
-    #enabled::before { content: ''; display: block; width: 14px; height: 14px; background: white; border-radius: 50%; }
-    #enabled:checked { background: var(--accent); }
-    #enabled:checked::before { transform: translateX(14px); }
-    .catalog { margin-top: 18px; border-top: 1px solid var(--glass-border); }
-    .group-heading, .built-in-row, .row {
-      display: grid; grid-template-columns: minmax(0, 1fr) 64px 76px;
-      align-items: center; gap: 8px; padding: 5px 12px;
+    .row { padding: 9px 0; }
+    .built-in-row { padding: 7px 0; min-height: 40px; }
+    .built-in-row .name {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      min-width: 0;
+      font-weight: 500;
     }
-    .group-heading { min-height: 38px; }
-    .group-heading span { font-size: 12px; color: var(--muted); text-align: center; }
-    .built-in-row, .row, .custom-heading { border-top: 1px solid var(--glass-border); }
-    .built-in-row { min-height: 35px; }
-    .row { padding-block: 8px; }
-    .inputs { display: grid; grid-template-columns: minmax(75px, 1fr) minmax(110px, 2fr); gap: 6px; }
-    input, button { font: inherit; color: inherit; }
-    input[type=checkbox] { accent-color: var(--accent); }
-    .check { display: grid; place-items: center; min-height: 26px; cursor: pointer; }
-    .check input { width: 15px; height: 15px; margin: 0; }
-    .inputs input { min-width: 0; width: 100%; padding: 5px 8px; border: 1px solid var(--glass-border);
-      border-radius: 6px; background: var(--surface); }
-    button { border-radius: 6px; padding: 4px 8px; border: 1px solid var(--glass-border);
-      background: var(--control); cursor: pointer; font-size: 13px; }
-    button:hover { background: var(--hover); }
-    .remove { justify-self: center; border-color: transparent; background: transparent; color: var(--muted); }
-    .remove:hover, .remove:focus-visible { color: var(--remove); background: var(--control); }
-    :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
-    footer { display: flex; align-items: center; justify-content: space-between; gap: 12px;
-      padding: 10px 22px; border-top: 1px solid var(--glass-border); }
-    footer p { font-size: 12px; color: var(--muted); }
-    #storage-warning { color: var(--remove); }
-    button[type=submit] { flex: none; background: var(--accent); color: white; padding: 5px 16px; }
-    button:disabled { opacity: .55; cursor: default; }
+    .built-in-row .name span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+    .inputs { display: grid; grid-template-columns: minmax(84px, 1fr) minmax(120px, 2fr); gap: 8px; }
+    .inputs label { display: block; min-width: 0; }
+
+    .col-label { justify-self: center; color: var(--text-3); font-size: 11.5px; font-weight: 500; }
+    .check { display: grid; place-items: center; }
+
+    .empty-custom {
+      padding: 18px 0 20px;
+      color: var(--text-3);
+      font-size: 12px;
+      text-align: center;
+    }
+
+    /* ---------- Footer ---------- */
+    footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 11px 22px;
+      border-top: 1px solid var(--border);
+      background: var(--bar);
+      -webkit-backdrop-filter: blur(20px) saturate(180%);
+      backdrop-filter: blur(20px) saturate(180%);
+    }
+    footer .messages { display: grid; gap: 2px; min-width: 0; }
+    #storage-warning { color: var(--danger); }
+
+    fieldset:disabled { opacity: .6; }
+
     @media (max-width: 560px) {
-      main { padding: 12px; }
+      header, main, footer { padding-inline: 14px; }
       .inputs { grid-template-columns: 1fr; }
+      .row, .built-in-row, .group-heading { grid-template-columns: minmax(0, 1fr) 54px 54px; }
     }
   </style>
   <script src="site-settings.js" defer></script>
 </head>
 <body>
-  <form id="settings" aria-label="站点设置">
+  <form id="settings" class="app" aria-label="站点设置">
+    <header>
+      <h1>站点设置</h1>
+      <p>管理可访问的站点，以及启动时的预加载行为。</p>
+    </header>
+
     <main>
       <fieldset id="fields" disabled>
-        <div class="preference">
-          <label for="enabled">启动时预加载</label>
-          <input type="checkbox" id="enabled" role="switch" aria-describedby="preload-help">
-          <p id="preload-help">下次启动时提前加载勾选的站点，加快首次切换，也会增加内存和网络用量。</p>
-        </div>
-        <div class="catalog">
-          <div class="group-heading"><h2>内置站点</h2><span>预加载</span></div>
-          <div id="built-in"></div>
-          <div class="group-heading custom-heading">
-            <h2>自定义站点</h2><span>预加载</span><button id="add" type="button">添加站点</button>
+        <section class="card">
+          <div class="preference">
+            <label for="enabled">启动时预加载</label>
+            <input type="checkbox" id="enabled" class="switch" role="switch" aria-describedby="preload-help">
+            <p id="preload-help">下次启动时提前加载勾选的站点，加快首次切换，也会增加内存和网络用量。</p>
           </div>
-          <div id="custom"></div>
-        </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h2>内置站点</h2>
+            <span class="hint">移除的站点可随时恢复</span>
+          </div>
+          <div class="card-body">
+            <div class="group-heading" aria-hidden="true">
+              <span></span><span class="col-label">预加载</span><span class="col-label">操作</span>
+            </div>
+            <div id="built-in"></div>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h2>自定义站点</h2>
+            <button id="add" type="button" class="btn btn-sm">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
+              添加站点
+            </button>
+          </div>
+          <div class="card-body">
+            <div class="group-heading" aria-hidden="true">
+              <span class="hint">名称与完整的 HTTPS 首页地址</span>
+              <span class="col-label">预加载</span><span class="col-label">操作</span>
+            </div>
+            <div id="custom"></div>
+            <p id="custom-empty" class="empty-custom" hidden>还没有自定义站点。点击右上角「添加站点」新增。</p>
+          </div>
+        </section>
       </fieldset>
     </main>
+
     <footer>
-      <div><p id="status" role="status"></p><p id="storage-warning" role="status" hidden></p></div>
-      <button type="submit" id="save" disabled>保存设置</button>
+      <div class="messages">
+        <p id="status" class="status" role="status"></p>
+        <p id="storage-warning" class="status" role="status" hidden></p>
+      </div>
+      <button type="submit" id="save" class="btn btn-primary" disabled>保存设置</button>
     </footer>
   </form>
 </body>

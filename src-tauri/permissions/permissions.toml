@@ -1,4 +1,14 @@
 [[permission]]
+identifier = "allow-open-current-page-in-browser"
+description = "Allows the toolbar to open its current page in the default browser."
+commands.allow = ["open_current_page_in_browser"]
+
+[[permission]]
+identifier = "allow-switch-site"
+description = "Allows the site toolbar to select a configured site."
+commands.allow = ["switch_site"]
+
+[[permission]]
 identifier = "allow-navigate-history"
 description = "Allows the toolbar to move one entry in its own WebView history and refresh its navigation controls."
 commands.allow = ["navigate_history", "refresh_site_controls"]

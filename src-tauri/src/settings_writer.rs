@@ -122,7 +122,7 @@ fn log_result(result: std::io::Result<()>) {
 mod tests {
     use super::*;
     use crate::{
-        settings::{record_reading_position, settings_from_json},
+        settings::{default_settings, record_reading_position},
         Site,
     };
 
@@ -134,7 +134,7 @@ mod tests {
         let parent = directory.join("data");
         std::fs::write(&parent, "").unwrap();
         let path = parent.join("settings.json");
-        let state = Arc::new(Mutex::new(settings_from_json(&serde_json::Value::Null)));
+        let state = Arc::new(Mutex::new(default_settings()));
         let (send, receive) = mpsc::channel();
         let writer = SettingsWriter::start(Some(path.clone()), state.clone(), move |failed| {
             let _ = send.send(failed);
@@ -174,7 +174,7 @@ mod tests {
                 write_lock: Mutex::new(()),
             }),
         };
-        let state = Arc::new(Mutex::new(settings_from_json(&serde_json::Value::Null)));
+        let state = Arc::new(Mutex::new(default_settings()));
         let url = "https://linux.do/t/topic/123".parse().unwrap();
         {
             let mut state = state.lock().unwrap();

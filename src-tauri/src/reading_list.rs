@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindowBuilder};
 use tokio::sync::oneshot;
 
-use crate::{current_site_window, reveal_site_window, site_settings};
+use crate::{current_site_window, site_settings, windows::reveal_site_window};
 
 const LABEL: &str = "reading-list";
 
@@ -27,7 +27,9 @@ pub(crate) struct DisplayEntry {
 }
 
 type Entries = Mutex<Result<Vec<Entry>, String>>;
-type EditResult = Result<(), String>;
+/// `Ok(true)` when the list changed. Duplicate saves and no-op updates report
+/// `Ok(false)` so callers can show an accurate notice.
+type EditResult = Result<bool, String>;
 
 pub(crate) struct ReadingList {
     entries: Arc<Entries>,
@@ -150,12 +152,12 @@ fn write_edit(entries: &Entries, path: &Path, edit: Edit) -> EditResult {
         .map_err(Clone::clone)?
         .clone();
     if !edit.apply(&mut updated) {
-        return Ok(());
+        return Ok(false);
     }
     let bytes = serde_json::to_vec_pretty(&updated).map_err(|error| error.to_string())?;
     crate::settings::write_app_data(path, bytes).map_err(|error| error.to_string())?;
     *entries.lock().unwrap() = Ok(updated);
-    Ok(())
+    Ok(true)
 }
 
 async fn edit_result(receive: Result<oneshot::Receiver<EditResult>, String>) -> EditResult {
@@ -201,9 +203,14 @@ pub(crate) fn save_current_page(app: &AppHandle) {
             let window = page_window.clone();
             tauri::async_runtime::spawn(async move {
                 match edit_result(pending).await {
-                    Ok(()) => {
+                    Ok(true) => {
                         let _ = window
                             .eval("window.__linuxdo_desktop_notice?.('saved', '已添加到稍后读')");
+                    }
+                    Ok(false) => {
+                        let _ = window.eval(
+                            "window.__linuxdo_desktop_notice?.('saved', '该页面已在稍后读中')",
+                        );
                     }
                     Err(error) => {
                         eprintln!("Could not save page: {error}");
@@ -266,7 +273,7 @@ pub(crate) async fn update_entry(
     let pending = app
         .state::<ReadingList>()
         .enqueue(Edit::Update { url, read });
-    edit_result(pending).await
+    edit_result(pending).await.map(|_| ())
 }
 
 #[tauri::command]
@@ -330,13 +337,13 @@ mod tests {
             read: false,
         };
         let submit = |edit| list.enqueue(edit).unwrap().blocking_recv().unwrap();
-        submit(Edit::Save(entry.clone())).unwrap();
+        assert!(submit(Edit::Save(entry.clone())).unwrap());
 
         // Prevent disk writes. Duplicate saves must still succeed and failed
         // edits must leave the committed in-memory list untouched.
         std::fs::remove_dir_all(&parent).unwrap();
         std::fs::write(&parent, "").unwrap();
-        submit(Edit::Save(entry.clone())).unwrap();
+        assert!(!submit(Edit::Save(entry.clone())).unwrap());
         let mark_read = || Edit::Update {
             url: entry.url.clone(),
             read: Some(true),
