@@ -8,7 +8,7 @@ use tauri::{
 
 use crate::{
     apply_toolbar_visibility,
-    browser::{is_web_url, launch_browser, open_current_page_in_browser},
+    browser::{is_web_url, launch_browser, open_in_browser},
     current_site_window,
     navigation::step_history,
     reading_list, resume_url, save_settings, site_settings,
@@ -52,7 +52,7 @@ pub(crate) fn build_app_menu(
     let app_menu = SubmenuBuilder::new(app, "LinuxDo")
         .about(Some(tauri::menu::AboutMetadata {
             name: Some("LinuxDo Desktop".into()),
-            version: Some("0.1.0".into()),
+            version: app.config().version.clone(),
             ..Default::default()
         }))
         .separator()
@@ -254,7 +254,7 @@ pub(crate) fn handle_menu_event(app: &AppHandle, id: &str) {
         }
         "open-data-dir" => {
             if let Ok(directory) = app.path().app_data_dir() {
-                let _ = std::thread::spawn(move || {
+                tauri::async_runtime::spawn_blocking(move || {
                     if let Err(error) = launch_browser(&directory.to_string_lossy()) {
                         eprintln!("Could not open data directory: {error}");
                     }
@@ -297,8 +297,9 @@ pub(crate) fn handle_menu_event(app: &AppHandle, id: &str) {
         }
         "open-external" => {
             if let Some(window) = current_site_window(app) {
-                if let Err(error) = open_current_page_in_browser(window) {
-                    eprintln!("Could not get the current page URL: {error}");
+                match window.url() {
+                    Ok(url) => open_in_browser(&url),
+                    Err(error) => eprintln!("Could not get the current page URL: {error}"),
                 }
             }
         }

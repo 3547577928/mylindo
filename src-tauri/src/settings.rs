@@ -130,7 +130,33 @@ pub(super) fn write_app_data(
     }
     let temporary = path.with_extension("tmp");
     std::fs::write(&temporary, bytes)?;
-    std::fs::rename(temporary, path)
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::fs::rename(temporary, path)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+
+        // std::fs::rename does not replace an existing destination on Windows.
+        let temporary: Vec<u16> = temporary.as_os_str().encode_wide().chain([0]).collect();
+        let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let result = unsafe {
+            MoveFileExW(
+                temporary.as_ptr(),
+                path.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if result == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
 }
 
 pub(super) fn record_reading_snapshot(
@@ -171,4 +197,21 @@ pub(super) fn record_reading_position(
         return true;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::write_app_data;
+
+    #[test]
+    fn write_app_data_replaces_an_existing_file() {
+        let directory =
+            std::env::temp_dir().join(format!("mylindo-write-app-data-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("settings.json");
+        write_app_data(&path, b"first").unwrap();
+        write_app_data(&path, b"second").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 }

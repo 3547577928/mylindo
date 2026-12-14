@@ -5,11 +5,13 @@ pub(crate) fn is_web_url(url: &Url) -> bool {
     matches!(url.scheme(), "http" | "https")
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn open_current_page_in_browser(window: WebviewWindow) -> Result<(), String> {
     let url = window.url().map_err(|error| error.to_string())?;
-    open_in_browser(&url);
-    Ok(())
+    if !is_web_url(&url) {
+        return Err("Only HTTP and HTTPS URLs can be opened externally".into());
+    }
+    launch_browser(url.as_str())
 }
 
 /// Open a web URL with the user's default browser.
@@ -18,7 +20,7 @@ pub(crate) fn open_in_browser(url: &Url) {
         return;
     }
     let url = url.as_str().to_owned();
-    let _ = std::thread::spawn(move || {
+    tauri::async_runtime::spawn_blocking(move || {
         if let Err(error) = launch_browser(&url) {
             eprintln!("Could not open URL in browser: {error}");
         }
