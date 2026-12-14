@@ -75,6 +75,7 @@ pub(crate) fn window_background(dark: bool) -> Color {
         Color(255, 255, 255, 255)
     }
 }
+
 pub(crate) fn sync_window_theme(window: &WebviewWindow, mode: ThemeMode, page_dark: bool) {
     let system_dark = window.theme().ok() == Some(Theme::Dark);
     let dark = mode.is_dark(system_dark, page_dark);

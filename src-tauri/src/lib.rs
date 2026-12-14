@@ -22,12 +22,13 @@ use settings::{
 use settings_writer::SettingsWriter;
 use site::Site;
 use theme::{apply_theme, sync_window_theme, ThemeMode};
-use windows::FIRST_TOOLBAR_READY;
 use windows::{
-    build_site_window, capture_reading_before_exit, hide_site_window,
-    install_macos_activation_observer, log_site_window_count, refresh_site_options,
-    restore_active_site_window, EXIT_CAPTURE, EXIT_CAPTURE_RUNNING, STARTUP_TIMING,
+    build_site_window, capture_reading_before_exit, hide_site_window, log_site_window_count,
+    refresh_site_options, EXIT_CAPTURE, EXIT_CAPTURE_RUNNING, FIRST_TOOLBAR_READY, STARTUP_TIMING,
 };
+// These two only exist on macOS; import them where their callers are gated.
+#[cfg(target_os = "macos")]
+use windows::{install_macos_activation_observer, restore_active_site_window};
 
 /// State shared between the window event handlers and the menu handlers.
 pub(crate) struct AppState {
