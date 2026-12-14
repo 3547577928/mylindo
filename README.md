@@ -81,7 +81,7 @@ Windows 和 Linux 构建也可用相同的站点、导航和稍后读流程做�
 
 - macOS 11+
 - Xcode Command Line Tools (`xcode-select --install`)
-- Rust 1.90+ (`rustup` recommended)
+- Rust 1.92+ (`rustup` recommended)
 - Node.js 18+
 
 ## Run in development

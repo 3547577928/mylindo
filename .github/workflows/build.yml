@@ -102,7 +102,7 @@ jobs:
           - platform: ubuntu-22.04
             toolchain: stable
           - platform: ubuntu-22.04
-            toolchain: "1.90"
+            toolchain: "1.92"
     runs-on: ${{ matrix.platform }}
     timeout-minutes: 30
     permissions:
