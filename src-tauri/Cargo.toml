@@ -26,7 +26,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["NSAcce
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSNotification", "NSObject", "NSOperation", "NSString"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.101", features = ["Win32_Storage_FileSystem", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 # Keep subframe navigations out of the application's top-level site router.
 # See vendor/wry-0.57.3/MYLINDO-PATCH.md.
