@@ -15,13 +15,15 @@ pub(super) struct CustomSite {
     pub url: Url,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub(super) struct SiteSettings {
     pub custom: Vec<CustomSite>,
     removed_built_in: BTreeSet<String>,
     pub preload: BTreeSet<String>,
     pub preload_enabled: bool,
+    /// Hidden site windows to keep alive; zero keeps the existing unlimited behavior.
+    pub background_limit: usize,
     next_id: u64,
 }
 
@@ -40,6 +42,7 @@ pub(super) struct SiteSettingsView<'a> {
     removed_built_in: Vec<(String, &'static str)>,
     preload: &'a BTreeSet<String>,
     preload_enabled: bool,
+    background_limit: usize,
 }
 
 impl SiteSettings {
@@ -108,22 +111,26 @@ impl SiteSettings {
         // the original file and disables saving for this session instead.
         let mut settings: Self =
             serde_json::from_value(value.clone()).map_err(|error| format!("sites: {error}"))?;
+        if settings.background_limit > 20 {
+            return Err("sites.background_limit must be between 0 and 20".into());
+        }
         let mut ids = BTreeSet::new();
         let mut origins = BTreeSet::new();
-        settings.custom.retain(|site| {
-            valid_url(&site.url)
-                && !site.title.trim().is_empty()
-                && ids.insert(site.id)
-                && origins.insert(site.url.origin().ascii_serialization())
-        });
+        for site in &settings.custom {
+            if !valid_url(&site.url)
+                || site.title.trim().is_empty()
+                || !ids.insert(site.id)
+                || !origins.insert(site.url.origin().ascii_serialization())
+            {
+                return Err("sites.custom contains an invalid or duplicate site".into());
+            }
+        }
         settings.next_id = settings
             .custom
             .iter()
             .fold(settings.next_id, |last, site| last.max(site.id));
         if settings.all().next().is_none() {
-            settings
-                .removed_built_in
-                .remove(&Site::LinuxDo.persist_key());
+            return Err("sites must contain at least one site".into());
         }
         Ok(settings)
     }
@@ -261,6 +268,18 @@ pub(super) fn get_site_settings(app: AppHandle) -> serde_json::Value {
     serde_json::to_value(view(&state)).expect("serializable site settings")
 }
 
+#[tauri::command]
+pub(super) fn settings_backup_available(app: AppHandle) -> bool {
+    app.state::<crate::SettingsWriter>().backup_available()
+}
+
+#[tauri::command]
+pub(super) fn restore_settings_backup(app: AppHandle) -> Result<(), String> {
+    app.state::<crate::SettingsWriter>()
+        .restore_backup(&app.state::<SharedState>())?;
+    app.restart();
+}
+
 fn view(state: &AppState) -> SiteSettingsView<'_> {
     SiteSettingsView {
         custom: &state.sites.custom,
@@ -276,6 +295,7 @@ fn view(state: &AppState) -> SiteSettingsView<'_> {
             .collect(),
         preload: &state.sites.preload,
         preload_enabled: state.sites.preload_enabled,
+        background_limit: state.sites.background_limit,
     }
 }
 
@@ -286,6 +306,7 @@ pub(super) async fn save_site_settings(
     removed_built_in: BTreeSet<String>,
     preload: BTreeSet<String>,
     preload_enabled: bool,
+    background_limit: usize,
 ) -> Result<serde_json::Value, String> {
     let ui = app.clone();
     let (send, receive) = tokio::sync::oneshot::channel();
@@ -296,6 +317,7 @@ pub(super) async fn save_site_settings(
             removed_built_in,
             preload,
             preload_enabled,
+            background_limit,
         ));
     })
     .map_err(|error| error.to_string())?;
@@ -310,6 +332,7 @@ fn apply_site_settings(
     removed_built_in: BTreeSet<String>,
     preload: BTreeSet<String>,
     preload_enabled: bool,
+    background_limit: usize,
 ) -> Result<serde_json::Value, String> {
     if !app.state::<crate::SettingsWriter>().available() {
         return Err("设置文件当前无法保存，请先检查应用数据目录。".into());
@@ -319,9 +342,14 @@ fn apply_site_settings(
     // shared state. Nothing below can leave the app half-updated.
     let (updated, added, removed, active) = {
         let state = shared.lock().unwrap();
-        let updated = state
-            .sites
-            .configure(custom, removed_built_in, preload, preload_enabled)?;
+        if background_limit > 20 {
+            return Err("后台保活数量必须在 0 到 20 之间。".into());
+        }
+        let mut updated =
+            state
+                .sites
+                .configure(custom, removed_built_in, preload, preload_enabled)?;
+        updated.background_limit = background_limit;
         let added: Vec<_> = updated
             .custom
             .iter()
@@ -338,20 +366,30 @@ fn apply_site_settings(
     // Phase 2 - grant runtime permissions for new sites. Capabilities cannot
     // be revoked, so an id that was granted must never be reused by a failed
     // edit; bump next_id up front even if a later step fails.
+    shared.lock().unwrap().sites.next_id = updated.next_id;
     for item in &added {
         allow_toolbar(&app, item).map_err(|error| error.to_string())?;
     }
-    shared.lock().unwrap().sites.next_id = updated.next_id;
     let next_active = if updated.contains(active) {
         active
     } else {
         updated.all().next().expect("at least one site")
     };
-    // Phase 3 - reveal the replacement window before committing. If this
-    // fails nothing has changed except the harmless next_id bump.
+    // Phase 3 - make the incoming configuration visible to the window builder
+    // while revealing the replacement. Roll back the configuration if window
+    // creation fails, retaining the bumped id and the old active window.
     if next_active != active {
-        crate::windows::reveal_site_window(&app, next_active, None)
-            .map_err(|error| error.to_string())?;
+        let previous = stage_replacement_sites(&shared, &updated);
+        let replacement_existed = app.get_webview_window(&next_active.label()).is_some();
+        if let Err(error) = crate::windows::reveal_site_window(&app, next_active, None) {
+            rollback_replacement_sites(&shared, previous, updated.next_id);
+            if !replacement_existed {
+                if let Some(window) = app.get_webview_window(&next_active.label()) {
+                    let _ = window.destroy();
+                }
+            }
+            return Err(error.to_string());
+        }
     }
     // Phase 4 - commit. Only infallible in-memory assignments remain.
     shared.lock().unwrap().sites = updated;
@@ -361,11 +399,14 @@ fn apply_site_settings(
         let mode = state.theme_mode;
         state.opened_sites.retain(|site| !removed.contains(site));
         for site in &removed {
+            crate::settings::clear_site_reading_position(&mut state, *site);
             state.site_urls.remove(site);
-            state.scroll_positions.remove(site);
-            state.reading_revisions.remove(site);
+            state.active_reading_documents.remove(site);
+            state.reading_sequences.remove(site);
+            state.reading_activation_orders.remove(site);
             state.dark_pages.remove(site);
             state.preloading.remove(site);
+            state.recent_sites.retain(|recent| recent != site);
         }
         // A failed schedule only means the write is retried later or on exit;
         // the in-memory settings are already authoritative.
@@ -388,7 +429,19 @@ fn apply_site_settings(
         }
     }
     crate::refresh_site_options(&app);
+    crate::windows::enforce_background_limit(&app, next_active);
     Ok(get_site_settings(app))
+}
+
+fn stage_replacement_sites(shared: &SharedState, updated: &SiteSettings) -> SiteSettings {
+    let mut state = shared.lock().unwrap();
+    std::mem::replace(&mut state.sites, updated.clone())
+}
+
+fn rollback_replacement_sites(shared: &SharedState, previous: SiteSettings, reserved_next_id: u64) {
+    let mut state = shared.lock().unwrap();
+    state.sites = previous;
+    state.sites.next_id = reserved_next_id;
 }
 
 pub(super) fn preload(app: &AppHandle) {
@@ -400,13 +453,18 @@ pub(super) fn preload(app: &AppHandle) {
         if !state.sites.preload_enabled {
             return;
         }
+        let limit = if state.sites.background_limit == 0 {
+            MAX_PRELOAD_SITES
+        } else {
+            MAX_PRELOAD_SITES.min(state.sites.background_limit)
+        };
         state
             .sites
             .all()
             .filter(|&site| {
                 state.active != site && state.sites.preload.contains(&site.persist_key())
             })
-            .take(MAX_PRELOAD_SITES)
+            .take(limit)
             .collect()
     };
     tauri::async_runtime::spawn(async move {
@@ -442,11 +500,7 @@ pub(super) fn preload(app: &AppHandle) {
                             ) {
                                 Ok(_) => crate::windows::log_site_window_count(&ui),
                                 Err(error) => {
-                                    ui.state::<SharedState>()
-                                        .lock()
-                                        .unwrap()
-                                        .preloading
-                                        .remove(&site);
+                                    crate::windows::finish_preloading(&ui, site);
                                     eprintln!("Could not preload site: {error}");
                                 }
                             }
@@ -524,7 +578,7 @@ mod tests {
 
     #[test]
     fn persists_custom_origin_and_preload_choice_with_reading_position() {
-        let sites = SiteSettings::default()
+        let mut sites = SiteSettings::default()
             .configure(
                 vec![input(None, "https://example.org/forum")],
                 BTreeSet::new(),
@@ -532,6 +586,7 @@ mod tests {
                 true,
             )
             .unwrap();
+        sites.background_limit = 3;
         let id = sites.custom[0].id;
         let key = Site::Custom(id).persist_key();
         let saved = serde_json::json!({
@@ -543,6 +598,7 @@ mod tests {
         assert_eq!(state.active, Site::Custom(id));
         assert_eq!(state.scroll_positions[&state.active], 480);
         assert!(state.sites.preload_enabled && state.sites.preload.contains(&key));
+        assert_eq!(state.sites.background_limit, 3);
         assert!(state
             .sites
             .locate(&"https://other.example.org/forum".parse().unwrap())
@@ -598,12 +654,65 @@ mod tests {
     }
 
     #[test]
+    fn replacement_configuration_is_staged_before_reveal_and_rolls_back_cleanly() {
+        let shared: crate::SharedState =
+            std::sync::Arc::new(std::sync::Mutex::new(crate::settings::default_settings()));
+        let updated = shared
+            .lock()
+            .unwrap()
+            .sites
+            .configure(
+                vec![input(None, "https://new.example.org")],
+                Site::all().map(Site::persist_key).into_iter().collect(),
+                BTreeSet::new(),
+                false,
+            )
+            .unwrap();
+        let replacement = updated.all().next().unwrap();
+        let reserved_next_id = updated.next_id;
+
+        let previous = stage_replacement_sites(&shared, &updated);
+        assert!(shared.lock().unwrap().sites.contains(replacement));
+        assert!(!shared.lock().unwrap().sites.contains(Site::LinuxDo));
+
+        rollback_replacement_sites(&shared, previous, reserved_next_id);
+        let state = shared.lock().unwrap();
+        assert!(state.sites.contains(Site::LinuxDo));
+        assert!(!state.sites.contains(replacement));
+        assert_eq!(state.sites.next_id, reserved_next_id);
+    }
+
+    #[test]
     fn malformed_sites_are_reported_instead_of_resetting_to_defaults() {
         let saved = serde_json::json!({ "sites": { "custom": "not a list" } });
         assert!(crate::settings::settings_from_json(&saved).is_err());
         assert!(
             crate::settings::decode_settings(Ok(br#"{"sites":{"preload":7}}"#.to_vec())).is_err()
         );
+        for sites in [
+            serde_json::json!({
+                "custom": [{"id": 1, "title": "", "url": "https://example.org"}]
+            }),
+            serde_json::json!({
+                "custom": [{"id": 1, "title": "Bad", "url": "http://example.org"}]
+            }),
+            serde_json::json!({
+                "custom": [
+                    {"id": 1, "title": "One", "url": "https://one.example.org"},
+                    {"id": 1, "title": "Two", "url": "https://two.example.org"}
+                ]
+            }),
+            serde_json::json!({
+                "custom": [
+                    {"id": 1, "title": "One", "url": "https://one.example.org/a"},
+                    {"id": 2, "title": "Two", "url": "https://one.example.org/b"}
+                ]
+            }),
+            serde_json::json!({"removed_built_in": ["linuxdo", "juejin", "v2ex", "nodeseek", "segmentfault"]}),
+            serde_json::json!({"background_limit": 21}),
+        ] {
+            assert!(SiteSettings::from_saved(Some(&sites)).is_err());
+        }
         // Missing or partial sites objects still fall back to defaults.
         assert!(crate::settings::decode_settings(Ok(b"{}".to_vec()))
             .unwrap()

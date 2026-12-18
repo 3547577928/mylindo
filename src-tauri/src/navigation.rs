@@ -3,8 +3,6 @@ use std::{
     time::Duration,
 };
 
-#[cfg(target_os = "macos")]
-use objc2_web_kit::WKWebView;
 use tauri::{async_runtime, AppHandle, Manager, Url, WebviewWindow};
 
 use crate::{site_settings, sync_settings_warning, Site};
@@ -32,25 +30,9 @@ pub(super) fn navigate_history(window: WebviewWindow, forward: bool) -> Result<(
 }
 
 pub(super) fn step_history(window: &WebviewWindow, forward: bool) -> tauri::Result<()> {
-    #[cfg(target_os = "macos")]
-    return window.with_webview(move |webview| {
-        // Tauri supplies a live WKWebView on the main thread for this callback.
-        let webview = unsafe { &*webview.inner().cast::<WKWebView>() };
-        // Select the adjacent entry explicitly, including same-document routes.
-        unsafe {
-            let list = webview.backForwardList();
-            let item = if forward {
-                list.forwardItem()
-            } else {
-                list.backItem()
-            };
-            if let Some(item) = item {
-                webview.goToBackForwardListItem(&item);
-            }
-        }
-    });
-
-    #[cfg(not(target_os = "macos"))]
+    // Use HTML session-history semantics on every platform. WKWebView's native
+    // backItem/forwardItem can skip several JS-created entries that have no
+    // recent user gesture, which is wrong for SPA routes.
     window.eval(if forward {
         "window.history.forward();"
     } else {
@@ -59,20 +41,18 @@ pub(super) fn step_history(window: &WebviewWindow, forward: bool) -> tauri::Resu
 }
 
 pub(super) fn sync_history_controls(window: &WebviewWindow) {
-    #[cfg(target_os = "macos")]
-    {
-        let target = window.clone();
-        let _ = window.with_webview(move |platform| {
-            // Tauri supplies a live WKWebView on the main thread.
-            let view = unsafe { &*platform.inner().cast::<WKWebView>() };
-            let (back, forward) = unsafe { (view.canGoBack(), view.canGoForward()) };
-            let _ = target.eval(format!(
-                "window.__linuxdo_desktop_history_controls?.({back}, {forward});"
-            ));
-        });
-    }
-    #[cfg(not(target_os = "macos"))]
-    let _ = window;
+    // Native WKWebView availability uses the same filtered history as backItem.
+    // Read the page's session history instead; without the Navigation API it is
+    // safer to leave the controls enabled than to hide valid SPA entries.
+    let _ = window.eval(
+        "(() => { \
+           const navigation = window.navigation; \
+           window.__linuxdo_desktop_history_controls?.( \
+             navigation ? navigation.canGoBack : true, \
+             navigation ? navigation.canGoForward : true \
+           ); \
+         })();",
+    );
 }
 
 #[tauri::command]
@@ -137,6 +117,15 @@ impl LoadWatch {
                         return;
                     }
                     state.task = None;
+                }
+                if let Some(site) = Site::from_label(window.label()) {
+                    let timed_out_preload =
+                        crate::windows::finish_preloading(window.app_handle(), site);
+                    if timed_out_preload && !window.is_visible().unwrap_or(false) {
+                        // An unresponsive page cannot answer the capture callback.
+                        // It is safe to discard only this still-hidden preload.
+                        let _ = window.destroy();
+                    }
                 }
                 let _ = window.set_title(&format!(
                     "{} · 加载超时，请通过「显示」重试或打开站点首页",

@@ -36,4 +36,4 @@ commands.allow = ["list_entries", "update_entry", "open_entry"]
 [[permission]]
 identifier = "allow-site-settings"
 description = "Allows the local settings window to manage sites and preloading."
-commands.allow = ["get_site_settings", "save_site_settings"]
+commands.allow = ["get_site_settings", "save_site_settings", "settings_backup_available", "restore_settings_backup"]

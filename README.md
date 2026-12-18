@@ -19,8 +19,8 @@ WebView on first visit and stays alive for the whole session. Switching sites re
 current one — new windows are born with the visible window's position and
 size, so nothing jumps — and each site keeps its scroll position,
 back/forward history and login state; cookies are shared through the
-persistent data store either way. The last active site, toolbar visibility
-and the last URL and vertical scroll position per site are remembered across launches
+persistent data store either way. The last active site, toolbar visibility,
+the last URL per site and independent vertical positions for recently visited pages are remembered across launches
 (`~/Library/Application Support/<identifier>/settings.json`), so the app
 and every site reopen where reading stopped.
 
@@ -51,6 +51,8 @@ and App menu items. `Cmd +/-/0` (and Ctrl+mouse wheel) zoom the page.
 
 在同一个设置窗口启用 **预加载** 并勾选常用站点。下次启动时，应用会先显示上次访问的站点，再逐个打开勾选站点的后台 WebView。首次切换可以复用已经打开的页面。预加载默认关闭，启用后会增加启动后的内存和网络用量。
 
+设置中的 **后台保活窗口** 可限制隐藏 WebView 数量（不含当前站点），默认 0 表示不限制。切站时优先休眠最久未用的隐藏窗口，标签仍保留；重新打开会恢复页面和阅读位置，但不会保留已休眠窗口的前进/后退历史。设置页也可用 **恢复上一版并重启** 回滚到最近一次保存前的配置，恢复过程会先校验备份并阻止旧写入覆盖它。
+
 内置站点也可以点「移除」再保存。移除当前站点后，应用会切换到列表中的第一个剩余站点。被移除的内置站点会保留在列表中并标记为「已移除」，点「恢复」后再保存即可找回。请至少保留一个站点。
 
 页面加载超时时可通过 **显示 → 刷新页面** 或 **打开当前站点首页** 恢复，也可以从 **站点** 菜单换到其他站点。阅读位置保存异常时，页面会显示提示，可通过 **显示 → 打开数据目录** 找到设置文件。
@@ -63,8 +65,23 @@ and App menu items. `Cmd +/-/0` (and Ctrl+mouse wheel) zoom the page.
 4. 打开稍后读，保存一篇帖子两次，确认只有一条记录。标记已读后退出并重开，确认状态仍然正确。
 5. 在站点内打开帖子，点击底部「在浏览器中打开」。确认系统浏览器打开该帖，应用仍停在原帖，后退一次仍返回原列表。
 6. 让目标站点停在一篇帖子，再从另一站点打开指向目标站首页的链接。确认落在目标站首页。另选一个停在帖子上的站点，用底部标签切换，确认回到原帖。
+7. 构造「旧帖 → 列表 → 新帖」的 SPA 历史，在新帖加载完成后立即后退。每次只退一个相邻历史项，不能越过列表；随后前进也只能前进一项。
+8. 在站点设置中一次移除全部旧站点并新增一个自定义站点。确认新站点窗口正常显示且应用不退出；再模拟窗口创建失败，确认旧配置和旧窗口仍保留。
+9. 从 A 切到 B 后，让隐藏的 A 定时跳转到受支持站点 C，确认前台仍停在 B。在 A 中嵌入 C 的 iframe，确认不会触发切站。预加载站点发生跨站重定向时，原标签也不能显示成另一站点。
+10. 打开第三方链接或 OAuth 页面，确认页面全局对象中不存在站点清单和阅读恢复 URL。返回受支持站点后，站点选择器和标签数据应恢复。
+11. 从稍后读显式打开一个曾保存滚动位置的页面，不滚动直接退出。再次启动时应从本次实际顶部位置恢复，不能复活更早的 offset。
 
 Windows 和 Linux 构建也可用相同的站点、导航和稍后读流程做桌面检查。使用应用菜单中的快捷键和退出命令。PR 会在 macOS、Windows 和 Linux 运行自动检查。
+
+macOS 还可运行真实 WKWebView 集成测试（本地站点、无公网依赖）：
+
+```bash
+cargo run --manifest-path integration-tests/Cargo.toml --locked
+```
+
+测试覆盖 SPA 相邻历史项、iframe、前后台导航、第三方页面、预加载和新窗口路由，详见 `integration-tests/README.md`。
+
+macOS 使用一份带主框架导航过滤的 Wry 本地补丁，防止 iframe 触发顶层切站；补丁范围和移除条件见 `src-tauri/vendor/wry-0.57.3/MYLINDO-PATCH.md`。
 
 ### 启动与后台内存测量
 

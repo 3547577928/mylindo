@@ -1,0 +1,19 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Mylindo WebView Integration Tests",
+  "version": "0.1.0",
+  "identifier": "com.example.linuxdo.webview-tests",
+  "build": {
+    "frontendDist": "./web"
+  },
+  "app": {
+    "windows": [],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": ["../src-tauri/icons/icon.png"]
+  }
+}

@@ -1,6 +1,9 @@
 use std::{
     path::PathBuf,
-    sync::{mpsc, Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex,
+    },
     thread,
     time::Duration,
 };
@@ -25,6 +28,11 @@ pub(super) struct SettingsWriter {
 struct SettingsFile {
     path: Option<PathBuf>,
     write_lock: Mutex<()>,
+    writes_disabled: AtomicBool,
+}
+
+fn backup_path(path: &std::path::Path) -> PathBuf {
+    path.with_extension("backup.json")
 }
 
 impl SettingsWriter {
@@ -36,6 +44,7 @@ impl SettingsWriter {
         let file = Arc::new(SettingsFile {
             path,
             write_lock: Mutex::new(()),
+            writes_disabled: AtomicBool::new(false),
         });
         let (wake, receiver) = mpsc::sync_channel(1);
         let worker_file = file.clone();
@@ -68,7 +77,11 @@ impl SettingsWriter {
     }
 
     pub(super) fn available(&self) -> bool {
-        self.file.path.is_some()
+        self.file.path.is_some() && !self.file.writes_disabled.load(Ordering::Acquire)
+    }
+
+    pub(super) fn disable_writes(&self) {
+        self.file.writes_disabled.store(true, Ordering::Release);
     }
 
     pub(super) fn schedule(&self, state: &mut AppState) -> Result<(), String> {
@@ -85,13 +98,42 @@ impl SettingsWriter {
     pub(super) fn flush(&self, state: &SharedState) {
         log_result(self.file.flush(state));
     }
+
+    pub(super) fn backup_available(&self) -> bool {
+        self.file
+            .path
+            .as_ref()
+            .is_some_and(|path| backup_path(path).is_file())
+    }
+
+    pub(super) fn restore_backup(&self, state: &SharedState) -> Result<(), String> {
+        let _write = self.file.write_lock.lock().unwrap();
+        let path = self
+            .file
+            .path
+            .as_ref()
+            .ok_or_else(|| "设置文件当前不可用。".to_owned())?;
+        let bytes =
+            std::fs::read(backup_path(path)).map_err(|_| "没有可恢复的设置备份。".to_owned())?;
+        crate::settings::decode_settings(Ok(bytes.clone()))
+            .map_err(|error| format!("设置备份无法读取：{error}"))?;
+        crate::settings::write_app_data(path, bytes).map_err(|error| error.to_string())?;
+        self.file.writes_disabled.store(true, Ordering::Release);
+        state.lock().unwrap().settings_dirty = false;
+        Ok(())
+    }
 }
 
 impl SettingsFile {
     fn flush(&self, state: &SharedState) -> std::io::Result<()> {
         // Take the snapshot under the write lock, so an exit flush cannot be
-        // overwritten by an older snapshot from the worker.
+        // overwritten by an older snapshot from the worker. Check the restore
+        // guard only after acquiring the lock: a worker may have been waiting
+        // while restore_backup disabled writes.
         let _write = self.write_lock.lock().unwrap();
+        if self.writes_disabled.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let snapshot = {
             let mut state = state.lock().unwrap();
             if !state.settings_dirty {
@@ -104,7 +146,13 @@ impl SettingsFile {
             .path
             .as_ref()
             .ok_or_else(|| std::io::Error::other("Settings path unavailable"))
-            .and_then(|path| write_app_data(path, snapshot));
+            .and_then(|path| {
+                if path.is_file() {
+                    let previous = std::fs::read(path)?;
+                    write_app_data(&backup_path(path), previous)?;
+                }
+                write_app_data(path, snapshot)
+            });
         if result.is_err() {
             state.lock().unwrap().settings_dirty = true;
         }
@@ -172,6 +220,7 @@ mod tests {
             file: Arc::new(SettingsFile {
                 path: Some(path.clone()),
                 write_lock: Mutex::new(()),
+                writes_disabled: AtomicBool::new(false),
             }),
         };
         let state = Arc::new(Mutex::new(default_settings()));
@@ -212,6 +261,49 @@ mod tests {
         );
         assert_eq!(saved["scroll_positions"]["linuxdo"], 850);
         assert!(!state.lock().unwrap().settings_dirty);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn backup_can_be_restored_without_a_late_writer_overwriting_it() {
+        let directory =
+            std::env::temp_dir().join(format!("mylindo-settings-backup-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("settings.json");
+        let (wake, _receiver) = mpsc::sync_channel(1);
+        let writer = SettingsWriter {
+            wake,
+            file: Arc::new(SettingsFile {
+                path: Some(path.clone()),
+                write_lock: Mutex::new(()),
+                writes_disabled: AtomicBool::new(false),
+            }),
+        };
+        let state = Arc::new(Mutex::new(default_settings()));
+        state.lock().unwrap().show_toolbar = false;
+        writer.schedule(&mut state.lock().unwrap()).unwrap();
+        writer.flush(&state);
+
+        state.lock().unwrap().compact_toolbar = true;
+        writer.schedule(&mut state.lock().unwrap()).unwrap();
+        writer.flush(&state);
+        assert!(writer.backup_available());
+        let backup: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(backup_path(&path)).unwrap()).unwrap();
+        assert_eq!(backup["show_toolbar"], false);
+        assert_eq!(backup["compact_toolbar"], false);
+
+        writer.restore_backup(&state).unwrap();
+        assert!(!writer.available());
+        assert!(writer.backup_available());
+        assert!(!state.lock().unwrap().settings_dirty);
+        state.lock().unwrap().theme_mode = crate::ThemeMode::Dark;
+        state.lock().unwrap().settings_dirty = true;
+        writer.flush(&state);
+        let restored: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(restored["compact_toolbar"], false);
+        assert_eq!(restored["theme_mode"], "system");
         std::fs::remove_dir_all(directory).unwrap();
     }
 }

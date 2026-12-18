@@ -34,6 +34,8 @@ pub(crate) struct AppState {
     pub(crate) sites: site_settings::SiteSettings,
     pub(crate) preloading: std::collections::BTreeSet<Site>,
     pub(crate) opened_sites: Vec<Site>,
+    /// Session-only site recency, with the most recently used site last.
+    pub(crate) recent_sites: Vec<Site>,
     /// Most recently focused site window; used by menu commands that act on
     /// "the" page (reload, back, open in browser). Site windows never both
     /// have focus, so this stays in sync with what the user sees.
@@ -48,10 +50,29 @@ pub(crate) struct AppState {
     /// Last URL each site was left on, reported by the toolbar script;
     /// remembered across restarts so a site reopens where reading stopped.
     pub(crate) site_urls: std::collections::BTreeMap<Site, Url>,
+    /// Independent reading offsets for recently visited URLs, keyed by site.
+    /// Timestamps are recency metadata only; document generations determine
+    /// snapshot order.
+    pub(crate) reading_positions:
+        std::collections::BTreeMap<Site, std::collections::BTreeMap<Url, ReadingPosition>>,
+    /// Legacy projection of `reading_positions` for each site's last URL.
     pub(crate) scroll_positions: std::collections::BTreeMap<Site, u32>,
-    pub(crate) reading_revisions: std::collections::BTreeMap<Site, u64>,
+    /// The document currently allowed to report ordinary scroll snapshots.
+    /// These generation maps are session-only and are never persisted.
+    pub(crate) active_reading_documents: std::collections::BTreeMap<Site, String>,
+    pub(crate) reading_sequences:
+        std::collections::BTreeMap<Site, std::collections::BTreeMap<String, u64>>,
+    /// Latest browser-timeline activation order accepted for each site.
+    pub(crate) reading_activation_orders: std::collections::BTreeMap<Site, u64>,
     pub(crate) settings_dirty: bool,
     pub(crate) settings_warning: Option<&'static str>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ReadingPosition {
+    pub(crate) scroll_y: u32,
+    /// Wall-clock microseconds, used only for recency and capacity pruning.
+    pub(crate) last_read_at: u64,
 }
 
 pub(crate) type SharedState = Arc<Mutex<AppState>>;
@@ -97,46 +118,152 @@ pub(crate) fn resume_url(app: &AppHandle, site: Site) -> Option<Url> {
 
 /// Toolbar-script command: record the page a site is on so the next launch
 /// reopens on that page.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ReadingSnapshot {
+    pub(crate) url: Url,
+    pub(crate) scroll_y: Option<u32>,
+    pub(crate) document_id: String,
+    pub(crate) sequence: u64,
+    pub(crate) activation_order: Option<u64>,
+}
+
+impl ReadingSnapshot {
+    fn new(
+        url: Url,
+        scroll_y: Option<u32>,
+        document_id: impl Into<String>,
+        sequence: u64,
+        activation_order: Option<u64>,
+    ) -> Self {
+        Self {
+            url,
+            scroll_y,
+            document_id: document_id.into(),
+            sequence,
+            activation_order,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 fn report_site_url(
     app: AppHandle,
     window: WebviewWindow,
     url: String,
     scroll_y: Option<u32>,
-    revision: u64,
+    document_id: String,
+    sequence: u64,
+    activation_order: Option<u64>,
+    activate: bool,
 ) -> Result<(), String> {
-    accept_reading_snapshot(&app, window.label(), &url, scroll_y, revision)
+    let Ok(url) = Url::parse(&url) else {
+        return Ok(());
+    };
+    let snapshot = ReadingSnapshot::new(url, scroll_y, document_id, sequence, activation_order);
+    accept_reading_snapshot(&app, window.label(), &snapshot, activate)
+}
+
+fn valid_document_id(document_id: &str) -> bool {
+    let bytes = document_id.as_bytes();
+    bytes.len() == 36
+        && bytes.iter().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                *byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
+}
+
+fn apply_reading_snapshot(
+    state: &mut AppState,
+    site: Site,
+    snapshot: &ReadingSnapshot,
+    activate: bool,
+    now: u64,
+) -> bool {
+    let document_id = snapshot.document_id.as_str();
+    let sequence = snapshot.sequence;
+    if !valid_document_id(document_id) || sequence == 0 {
+        return false;
+    }
+    let last_sequence = state
+        .reading_sequences
+        .get(&site)
+        .and_then(|sequences| sequences.get(document_id))
+        .copied()
+        .unwrap_or(0);
+    if sequence <= last_sequence {
+        return false;
+    }
+    if activate {
+        let Some(activation_order) = snapshot.activation_order.filter(|order| *order > 0) else {
+            return false;
+        };
+        if state
+            .reading_activation_orders
+            .get(&site)
+            .is_some_and(|last| *last >= activation_order)
+        {
+            return false;
+        }
+    } else {
+        if snapshot.activation_order.is_some()
+            || state
+                .active_reading_documents
+                .get(&site)
+                .map(String::as_str)
+                != Some(document_id)
+        {
+            return false;
+        }
+    }
+
+    if activate {
+        if let Some(activation_order) = snapshot.activation_order {
+            state
+                .reading_activation_orders
+                .insert(site, activation_order);
+        }
+        state
+            .active_reading_documents
+            .insert(site, document_id.to_owned());
+    }
+    state
+        .reading_sequences
+        .entry(site)
+        .or_default()
+        .insert(document_id.to_owned(), sequence);
+    record_reading_snapshot(state, site, snapshot.url.clone(), snapshot.scroll_y, now)
 }
 
 pub(crate) fn accept_reading_snapshot(
     app: &AppHandle,
     label: &str,
-    url: &str,
-    scroll_y: Option<u32>,
-    revision: u64,
+    snapshot: &ReadingSnapshot,
+    activate: bool,
 ) -> Result<(), String> {
-    let (Some(site), Ok(url)) = (Site::from_label(label), Url::parse(url)) else {
+    let Some(site) = Site::from_label(label) else {
         return Ok(());
     };
-    if site_settings::locate(app, &url) != Some(site) {
+    if site_settings::locate(app, &snapshot.url) != Some(site) {
         return Ok(());
     }
     // Only trust snapshots that describe the page the WebView actually shows.
     // A compromised site could otherwise persist an arbitrary same-site URL,
-    // or claim a huge revision to block every later genuine report.
+    // or invent positions for another route.
     let shown = app
         .get_webview_window(label)
         .and_then(|window| window.url().ok());
-    if shown.as_ref() != Some(&url) {
+    if shown.as_ref() != Some(&snapshot.url) {
         return Ok(());
     }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|since| since.as_micros() as u64)
         .unwrap_or(0);
-    if revision > now.saturating_add(60_000_000) {
-        return Ok(());
-    }
     if let Some(startup) = STARTUP_TIMING.get() {
         if !FIRST_TOOLBAR_READY.swap(true, Ordering::Relaxed) {
             eprintln!(
@@ -152,7 +279,8 @@ pub(crate) fn accept_reading_snapshot(
     if !state.sites.contains(site) {
         return Ok(());
     }
-    if record_reading_snapshot(&mut state, site, url, scroll_y, revision) || state.settings_dirty {
+    let changed = apply_reading_snapshot(&mut state, site, snapshot, activate, now);
+    if changed || state.settings_dirty {
         save_settings(app, &mut state)?;
     }
     Ok(())
@@ -238,6 +366,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             site_settings::get_site_settings,
             site_settings::save_site_settings,
+            site_settings::settings_backup_available,
+            site_settings::restore_settings_backup,
             navigation::navigate_history,
             navigation::switch_site,
             open_current_page_in_browser,
@@ -267,27 +397,30 @@ pub fn run() {
                 Err(_) => None,
             };
             app.manage(data_lock);
-            let mut settings_file = settings_path(app.handle());
+            let settings_file = settings_path(app.handle());
             let settings = settings_file.as_ref().map(|path| decode_settings(std::fs::read(path)));
+            let mut saving_disabled = false;
             let mut settings = match settings {
                 Some(Ok(settings)) => settings,
                 Some(Err(error)) => {
                     eprintln!("Could not read settings; original file retained and saving disabled for this session: {error}");
-                    settings_file = None;
+                    saving_disabled = true;
                     default_settings()
                 }
                 None => {
                     eprintln!("Settings path unavailable; saving disabled for this session");
+                    saving_disabled = true;
                     default_settings()
                 }
             };
-            if settings_file.is_none() {
+            if saving_disabled {
                 settings.settings_warning = Some("阅读位置和偏好无法保存。可通过「显示 → 打开数据目录」检查设置文件。");
             }
             let show_toolbar = settings.show_toolbar;
             let theme_mode = settings.theme_mode;
             let active = settings.active;
             settings.opened_sites.push(active);
+            settings.recent_sites.push(active);
             for custom in &settings.sites.custom {
                 site_settings::allow_toolbar(app.handle(), custom)?;
             }
@@ -295,14 +428,18 @@ pub fn run() {
             // The page-load handler needs preferences as soon as it runs.
             let settings = Arc::new(Mutex::new(settings));
             let writer_app = app.handle().clone();
-            app.manage(SettingsWriter::start(settings_file, settings.clone(), move |failed| {
+            let writer = SettingsWriter::start(settings_file, settings.clone(), move |failed| {
                 let ui_app = writer_app.clone();
                 let _ = writer_app.run_on_main_thread(move || {
                     update_settings_warning(&ui_app, failed.then_some(
                         "阅读位置暂时无法保存。可通过「显示 → 打开数据目录」检查设置文件。",
                     ));
                 });
-            })?);
+            })?;
+            if saving_disabled {
+                writer.disable_writes();
+            }
+            app.manage(writer);
             app.manage(settings);
             app.manage(reading_list::load(app.handle())?);
             apply_theme(app.handle(), theme_mode);
@@ -451,7 +588,7 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::{record_reading_position, settings_from_json};
+    use crate::settings::{reading_offset, record_reading_position_at, settings_from_json};
     use crate::site::site_for_url;
 
     #[test]
@@ -467,7 +604,7 @@ mod tests {
     }
 
     #[test]
-    fn reading_positions_follow_the_current_url_and_accept_legacy_settings() {
+    fn reading_positions_are_independent_for_each_url() {
         let first = Url::parse("https://linux.do/t/topic/123").unwrap();
         let next = Url::parse("https://linux.do/t/topic/456").unwrap();
         let site = Site::LinuxDo;
@@ -478,27 +615,57 @@ mod tests {
         assert_eq!(state.site_urls.get(&site), Some(&first));
         assert!(!state.compact_toolbar);
         assert!(state.scroll_positions.is_empty());
-        assert!(record_reading_position(
+        assert!(record_reading_position_at(
             &mut state,
             site,
             first.clone(),
-            Some(800)
+            Some(800),
+            1,
         ));
-        assert!(!record_reading_position(
+        assert!(record_reading_position_at(
             &mut state,
             site,
             first.clone(),
-            None
+            None,
+            2,
         ));
+        assert_eq!(reading_offset(&state, site, &first), 800);
         assert_eq!(state.scroll_positions.get(&site), Some(&800));
-        assert!(record_reading_position(
+        assert!(record_reading_position_at(
             &mut state,
             site,
             next.clone(),
-            None
+            None,
+            3,
         ));
-        assert!(!record_reading_position(&mut state, site, first, Some(900)));
         assert_eq!(state.site_urls.get(&site), Some(&next));
+        assert!(state.scroll_positions.is_empty());
+        assert_eq!(reading_offset(&state, site, &first), 800);
+        assert!(record_reading_position_at(
+            &mut state,
+            site,
+            next.clone(),
+            Some(600),
+            4,
+        ));
+        assert!(record_reading_position_at(
+            &mut state,
+            site,
+            first.clone(),
+            Some(900),
+            5,
+        ));
+        assert_eq!(reading_offset(&state, site, &first), 900);
+        assert_eq!(reading_offset(&state, site, &next), 600);
+        assert!(record_reading_position_at(
+            &mut state,
+            site,
+            first.clone(),
+            Some(0),
+            6,
+        ));
+        assert_eq!(reading_offset(&state, site, &first), 0);
+        assert_eq!(reading_offset(&state, site, &next), 600);
         assert!(state.scroll_positions.is_empty());
     }
 
@@ -554,44 +721,217 @@ mod tests {
     }
 
     #[test]
-    fn newer_reading_snapshots_win_across_routes_and_on_exit() {
+    fn document_generations_control_same_url_navigation_and_restore() {
         let mut state = default_settings();
         let site = Site::LinuxDo;
-        let list: Url = "https://linux.do/latest".parse().unwrap();
-        let topic: Url = "https://linux.do/t/topic/123".parse().unwrap();
+        let url: Url = "https://linux.do/t/topic/123".parse().unwrap();
+        let a = "00000000-0000-4000-8000-000000000001";
+        let b = "00000000-0000-4000-8000-000000000002";
+        let snapshot = |scroll_y, id, sequence, activation_order| {
+            ReadingSnapshot::new(url.clone(), scroll_y, id, sequence, activation_order)
+        };
 
-        assert!(record_reading_snapshot(
+        assert!(apply_reading_snapshot(
             &mut state,
             site,
-            topic.clone(),
-            Some(250),
-            1
+            &snapshot(Some(800), a, 1, Some(1)),
+            true,
+            10_000,
         ));
-        assert!(record_reading_snapshot(
+        // B is a new generation, so its sequence starts at one. Its earlier
+        // wall clock is irrelevant to acceptance and LRU metadata.
+        assert!(apply_reading_snapshot(
             &mut state,
             site,
-            list.clone(),
-            Some(800),
-            3
+            &snapshot(Some(0), b, 1, Some(2)),
+            true,
+            5,
         ));
-        assert!(!record_reading_snapshot(
+        assert_eq!(reading_offset(&state, site, &url), 0);
+
+        // A has a much larger sequence and timestamp, but ordinary scroll
+        // reports cannot take ownership back from the visible document B.
+        assert!(!apply_reading_snapshot(
             &mut state,
             site,
-            topic,
-            Some(500),
-            2
+            &snapshot(Some(900), a, 900, None),
+            false,
+            50_000,
         ));
-        assert!(!record_reading_snapshot(
+        assert_eq!(state.active_reading_documents[&site], b);
+        assert_eq!(state.reading_sequences[&site][a], 1);
+        assert_eq!(reading_offset(&state, site, &url), 0);
+
+        // BFCache restoration explicitly reactivates A and continues A's own
+        // sequence rather than rebasing it above B's sequence.
+        assert!(apply_reading_snapshot(
             &mut state,
             site,
-            list.clone(),
-            None,
-            4
+            &snapshot(Some(250), a, 2, Some(3)),
+            true,
+            1,
         ));
-        assert_eq!(state.site_urls[&site], list);
-        assert_eq!(state.scroll_positions[&site], 800);
-        assert!(record_reading_snapshot(&mut state, site, list, Some(0), 5));
-        assert_eq!(state.scroll_positions[&site], 0);
+        assert_eq!(state.active_reading_documents[&site], a);
+        assert_eq!(reading_offset(&state, site, &url), 250);
+        assert_eq!(
+            state.reading_positions[&site][&url].last_read_at, 1,
+            "time is stored as recency metadata, not an ordering key"
+        );
+
+        // B cannot overwrite A after restoration, even with a later sequence.
+        assert!(!apply_reading_snapshot(
+            &mut state,
+            site,
+            &snapshot(Some(0), b, 2, None),
+            false,
+            60_000,
+        ));
+        assert_eq!(reading_offset(&state, site, &url), 250);
+        // A delayed activate from B is also rejected: its activation order
+        // predates A's pageshow, even though B's document sequence is fresh.
+        assert!(!apply_reading_snapshot(
+            &mut state,
+            site,
+            &snapshot(Some(0), b, 2, Some(2)),
+            true,
+            60_001,
+        ));
+        assert_eq!(state.active_reading_documents[&site], a);
+        assert_eq!(state.reading_sequences[&site][b], 1);
+        assert_eq!(reading_offset(&state, site, &url), 250);
+    }
+
+    #[test]
+    fn stale_activation_cannot_switch_documents_but_new_pageshow_can_restore() {
+        let mut state = default_settings();
+        let site = Site::LinuxDo;
+        let url: Url = "https://linux.do/t/topic/123".parse().unwrap();
+        let old = "00000000-0000-4000-8000-000000000001";
+        let visible = "00000000-0000-4000-8000-000000000002";
+        let snapshot = |scroll_y, id, sequence, activation_order| {
+            ReadingSnapshot::new(url.clone(), scroll_y, id, sequence, activation_order)
+        };
+
+        assert!(apply_reading_snapshot(
+            &mut state,
+            site,
+            &snapshot(Some(0), visible, 1, Some(102)),
+            true,
+            1,
+        ));
+        // The old document's initial activation arrived after the new one.
+        assert!(!apply_reading_snapshot(
+            &mut state,
+            site,
+            &snapshot(Some(900), old, 1, Some(101)),
+            true,
+            2,
+        ));
+        assert_eq!(state.active_reading_documents[&site], visible);
+        assert_eq!(reading_offset(&state, site, &url), 0);
+
+        // A genuinely newer BFCache pageshow may activate the old generation.
+        assert!(apply_reading_snapshot(
+            &mut state,
+            site,
+            &snapshot(Some(250), old, 2, Some(103)),
+            true,
+            3,
+        ));
+        assert_eq!(state.active_reading_documents[&site], old);
+        assert_eq!(state.reading_sequences[&site][old], 2);
+        assert_eq!(reading_offset(&state, site, &url), 250);
+    }
+
+    #[test]
+    fn reading_snapshot_validation_and_sequences_have_no_rejection_side_effects() {
+        let mut state = default_settings();
+        let site = Site::LinuxDo;
+        let url: Url = "https://linux.do/latest".parse().unwrap();
+        let a = "00000000-0000-4000-8000-000000000001";
+        let b = "00000000-0000-4000-8000-000000000002";
+        let snapshot = |scroll_y, id, sequence, activation_order| {
+            ReadingSnapshot::new(url.clone(), scroll_y, id, sequence, activation_order)
+        };
+        for invalid in [
+            "",
+            "not-a-uuid",
+            "00000000-0000-4000-8000-00000000000100",
+            "00000000_0000-4000-8000-000000000001",
+            "00000000-0000-4000-8000-00000000000g",
+        ] {
+            assert!(!apply_reading_snapshot(
+                &mut state,
+                site,
+                &snapshot(Some(800), invalid, 1, Some(1)),
+                true,
+                1,
+            ));
+        }
+        assert!(!apply_reading_snapshot(
+            &mut state,
+            site,
+            &snapshot(Some(800), a, 0, Some(1)),
+            true,
+            1,
+        ));
+        assert!(state.active_reading_documents.is_empty());
+        assert!(state.reading_sequences.is_empty());
+        assert!(state.reading_activation_orders.is_empty());
+        assert!(state.site_urls.is_empty());
+        assert!(state.reading_positions.is_empty());
+
+        assert!(apply_reading_snapshot(
+            &mut state,
+            site,
+            &snapshot(Some(800), a, 1, Some(1)),
+            true,
+            1,
+        ));
+        for sequence in [1, 0] {
+            assert!(!apply_reading_snapshot(
+                &mut state,
+                site,
+                &snapshot(Some(1), a, sequence, Some(2)),
+                true,
+                2,
+            ));
+        }
+        assert!(apply_reading_snapshot(
+            &mut state,
+            site,
+            &snapshot(Some(700), a, 3, None),
+            false,
+            3,
+        ));
+        assert!(!apply_reading_snapshot(
+            &mut state,
+            site,
+            &snapshot(Some(2), a, 2, Some(2)),
+            true,
+            4,
+        ));
+        assert!(!apply_reading_snapshot(
+            &mut state,
+            site,
+            &snapshot(Some(2), b, 0, Some(2)),
+            true,
+            4,
+        ));
+        for activation_order in [None, Some(0), Some(1)] {
+            assert!(!apply_reading_snapshot(
+                &mut state,
+                site,
+                &snapshot(Some(2), b, 1, activation_order),
+                true,
+                4,
+            ));
+        }
+        assert_eq!(state.active_reading_documents[&site], a);
+        assert_eq!(state.reading_sequences[&site][a], 3);
+        assert!(!state.reading_sequences[&site].contains_key(b));
+        assert_eq!(state.reading_activation_orders[&site], 1);
+        assert_eq!(reading_offset(&state, site, &url), 700);
     }
 
     #[test]

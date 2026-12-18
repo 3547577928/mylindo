@@ -44,6 +44,7 @@ struct Writer {
 enum Edit {
     Save(Entry),
     Update { url: String, read: Option<bool> },
+    Reload,
 }
 
 impl Edit {
@@ -70,6 +71,7 @@ impl Edit {
                 entries.retain(|entry| entry.url != url);
                 entries.len() != before
             }
+            Self::Reload => false,
         }
     }
 }
@@ -90,10 +92,15 @@ impl ReadingList {
             .name("reading-list-writer".into())
             .spawn(move || {
                 for (edit, completion) in receive {
-                    let result = path
-                        .as_ref()
-                        .map_err(Clone::clone)
-                        .and_then(|path| write_edit(&worker_entries, path, edit));
+                    let result = if matches!(&edit, Edit::Reload) {
+                        path.as_ref()
+                            .map_err(Clone::clone)
+                            .and_then(|path| reload_entries(&worker_entries, path))
+                    } else {
+                        path.as_ref()
+                            .map_err(Clone::clone)
+                            .and_then(|path| write_edit(&worker_entries, path, edit))
+                    };
                     let _ = completion.send(result);
                 }
             })?;
@@ -156,6 +163,12 @@ fn write_edit(entries: &Entries, path: &Path, edit: Edit) -> EditResult {
     }
     let bytes = serde_json::to_vec_pretty(&updated).map_err(|error| error.to_string())?;
     crate::settings::write_app_data(path, bytes).map_err(|error| error.to_string())?;
+    *entries.lock().unwrap() = Ok(updated);
+    Ok(true)
+}
+
+fn reload_entries(entries: &Entries, path: &Path) -> EditResult {
+    let updated = decode_entries(std::fs::read(path))?;
     *entries.lock().unwrap() = Ok(updated);
     Ok(true)
 }
@@ -243,10 +256,15 @@ pub(crate) fn show(app: &AppHandle) -> tauri::Result<()> {
 }
 
 #[tauri::command]
-pub(crate) fn list_entries(
+pub(crate) async fn list_entries(
     app: AppHandle,
     state: tauri::State<'_, ReadingList>,
 ) -> Result<Vec<DisplayEntry>, String> {
+    let needs_reload = state.entries.lock().unwrap().is_err();
+    if needs_reload {
+        // Retry through the writer so a reload cannot overtake an accepted edit.
+        edit_result(state.enqueue(Edit::Reload)).await?;
+    }
     let entries = state.entries.lock().unwrap();
     Ok(entries
         .as_ref()
@@ -321,6 +339,36 @@ mod tests {
         assert!(decode_entries(Err(ErrorKind::PermissionDenied.into())).is_err());
         assert!(decode_entries(Ok(b"[".to_vec())).is_err());
         assert!(decode_entries(Ok(b"[]".to_vec())).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_repaired_file_reloads_through_the_writer_without_restarting() {
+        let directory = std::env::temp_dir().join(format!(
+            "mylindo-reading-list-reload-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("reading-list.json");
+        std::fs::write(&path, "[").unwrap();
+        let list = ReadingList::from_path(Ok(path.clone())).unwrap();
+        assert!(list.entries.lock().unwrap().is_err());
+
+        let entry = Entry {
+            url: "https://linux.do/t/topic/123".into(),
+            title: "Recovered".into(),
+            read: false,
+        };
+        std::fs::write(&path, serde_json::to_vec(&vec![entry]).unwrap()).unwrap();
+        let pending = list.enqueue(Edit::Reload).unwrap();
+        pending.blocking_recv().unwrap().unwrap();
+        {
+            let entries = list.entries.lock().unwrap();
+            let entries = entries.as_ref().unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].title, "Recovered");
+        }
+        list.finish();
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

@@ -24,10 +24,12 @@ use tauri::{
 use crate::browser::open_in_browser;
 use crate::menu::sync_site_menu;
 use crate::navigation::{sync_history_controls, LoadWatch};
+use crate::settings::reading_offset;
 use crate::theme::window_background;
 use crate::{
     accept_reading_snapshot, current_site_window, resume_url, save_settings, site_settings,
-    sync_settings_warning, update_page_theme, SharedState, Site, ThemeMode,
+    sync_settings_warning, update_page_theme, AppState, ReadingSnapshot, SharedState, Site,
+    ThemeMode,
 };
 #[cfg(target_os = "macos")]
 use objc2_app_kit::NSApplicationDidBecomeActiveNotification;
@@ -45,7 +47,10 @@ pub(crate) struct WindowOrigin {
 }
 
 pub(crate) fn visible_window_origin(app: &AppHandle) -> Option<WindowOrigin> {
-    let outgoing = site_settings::all(app)
+    let sites = app
+        .try_state::<SharedState>()
+        .map(|state| window_site_candidates(&state.lock().unwrap()))?;
+    let outgoing = sites
         .into_iter()
         .filter_map(|site| app.get_webview_window(&site.label()))
         .find(|window| window.is_visible().unwrap_or(false))?;
@@ -57,6 +62,18 @@ pub(crate) fn visible_window_origin(app: &AppHandle) -> Option<WindowOrigin> {
         position,
         maximized: outgoing.is_maximized().ok()?,
     })
+}
+
+fn window_site_candidates(state: &AppState) -> std::collections::BTreeSet<Site> {
+    // During settings replacement the incoming configuration is staged before
+    // the new window is built. Keep outgoing, already-opened sites in the
+    // candidate set so the replacement still inherits their geometry.
+    state
+        .opened_sites
+        .iter()
+        .copied()
+        .chain(state.sites.all())
+        .collect()
 }
 
 pub(crate) fn build_site_window(
@@ -73,11 +90,7 @@ pub(crate) fn build_site_window(
         .try_state::<SharedState>()
         .map(|state| {
             let state = state.lock().unwrap();
-            let scroll_y = if restore_reading && state.site_urls.get(&site) == Some(&url) {
-                state.scroll_positions.get(&site).copied().unwrap_or(0)
-            } else {
-                0
-            };
+            let scroll_y = restored_scroll_y(&state, site, &url, restore_reading);
             (
                 state.theme_mode,
                 state.show_toolbar,
@@ -131,15 +144,17 @@ pub(crate) fn build_site_window(
     let scroll_restore_url = serde_json::to_string(&(scroll_y > 0).then(|| initial_url.as_str()))
         .expect("serializable scroll restore URL");
     let toolbar_script = format!(
-        "window.__linuxdo_desktop_site = {site_url};\n\
-         window.__linuxdo_desktop_site_page = {origins}.includes(location.origin);\n\
-         window.__linuxdo_desktop_site_options = {site_options};\n\
-         window.__linuxdo_desktop_opened_sites = {opened_sites};\n\
+        "window.__linuxdo_desktop_site_page = {origins}.includes(location.origin);\n\
+         if (window.__linuxdo_desktop_site_page) {{\n\
+           window.__linuxdo_desktop_site = {site_url};\n\
+           window.__linuxdo_desktop_site_options = {site_options};\n\
+           window.__linuxdo_desktop_opened_sites = {opened_sites};\n\
+           window.__linuxdo_desktop_initial_scroll_url = {scroll_restore_url};\n\
+         }}\n\
          window.__linuxdo_desktop_theme = '{mode}';\n\
          window.__linuxdo_desktop_toolbar_hidden = {};\n\
          window.__linuxdo_desktop_toolbar_compact = {compact};\n\
-         window.__linuxdo_desktop_native_history = {};\n\
-         window.__linuxdo_desktop_initial_scroll_url = {scroll_restore_url};\n{TOOLBAR_SCRIPT}",
+         window.__linuxdo_desktop_native_history = {};\n{TOOLBAR_SCRIPT}",
         !show_toolbar,
         cfg!(target_os = "macos"),
     );
@@ -156,6 +171,7 @@ pub(crate) fn build_site_window(
             }
             page_load_watch.finish();
             let app = window.app_handle();
+            finish_preloading(app, site);
             if !app
                 .state::<SharedState>()
                 .lock()
@@ -218,8 +234,16 @@ pub(crate) fn build_site_window(
             let Some(target_site) = site_settings::locate(&navigation_app, target) else {
                 return true;
             };
-            if target_site == site || is_preloading(&navigation_app, site) {
+            if is_preloading(&navigation_app, site) {
+                // Never commit another site's document into a preloaded window.
+                return target_site == site;
+            }
+            if target_site == site {
                 return true;
+            }
+            // Hidden site WebViews stay alive, but must not steal the foreground.
+            if !is_active_site_window(&navigation_app, site) {
+                return false;
             }
             let url = target.clone();
             let app = navigation_app.clone();
@@ -229,6 +253,9 @@ pub(crate) fn build_site_window(
             tauri::async_runtime::spawn(async move {
                 let ui_app = app.clone();
                 if let Err(error) = app.run_on_main_thread(move || {
+                    if !is_active_site_window(&ui_app, site) {
+                        return;
+                    }
                     if let Err(error) = reveal_site_window(&ui_app, target_site, Some(url)) {
                         eprintln!("Could not switch site: {error}");
                         if let Some(window) = current_site_window(&ui_app) {
@@ -244,7 +271,9 @@ pub(crate) fn build_site_window(
         .on_new_window({
             let new_window_app = app.clone();
             move |url, _features| {
-                if is_preloading(&new_window_app, site) {
+                if is_preloading(&new_window_app, site)
+                    || !is_active_site_window(&new_window_app, site)
+                {
                     return tauri::webview::NewWindowResponse::Deny;
                 }
                 // target=_blank / window.open never spawns an app window:
@@ -266,6 +295,14 @@ pub(crate) fn build_site_window(
         let _ = window.set_background_color(Some(window_background(true)));
     }
     Ok(window)
+}
+
+fn restored_scroll_y(state: &AppState, site: Site, url: &Url, restore: bool) -> u32 {
+    if restore {
+        reading_offset(state, site, url)
+    } else {
+        0
+    }
 }
 
 pub(crate) static FIRST_LOAD_FINISHED: AtomicBool = AtomicBool::new(false);
@@ -427,18 +464,22 @@ pub(crate) fn reveal_site_window(
             state.active = target;
             let _ = save_settings(app, &mut state);
         }
-        if state.opened_sites.contains(&target) {
+        let added_tab = if state.opened_sites.contains(&target) {
             false
         } else {
             state.opened_sites.push(target);
             true
-        }
+        };
+        state.recent_sites.retain(|site| *site != target);
+        state.recent_sites.push(target);
+        added_tab
     } else {
         false
     };
     if added_tab {
         refresh_site_options(app);
     }
+    enforce_background_limit(app, target);
     sync_site_menu(app, target);
     Ok(())
 }
@@ -496,6 +537,9 @@ fn sync_visible_geometry(app: &AppHandle, incoming: &WebviewWindow) -> tauri::Re
 /// window, cross-site links load in the other site's window — and everything
 /// else opens in the system browser.
 pub(crate) fn route_new_window(app: &AppHandle, source: Site, url: Url) {
+    if !is_active_site_window(app, source) {
+        return;
+    }
     let Some(target_site) = site_settings::locate(app, &url) else {
         // Ignore non-web schemes (about:blank, custom schemes) instead of
         // puzzling the user with an empty browser tab.
@@ -519,15 +563,11 @@ pub(crate) const EXIT_CAPTURE_RUNNING: u8 = 1;
 pub(crate) const EXIT_CAPTURE_COMPLETE: u8 = 2;
 pub(crate) static EXIT_CAPTURE: AtomicU8 = AtomicU8::new(0);
 
-pub(crate) fn capture_reading_before_exit(app: &AppHandle, code: i32) {
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Snapshot {
-        url: String,
-        scroll_y: Option<u32>,
-        revision: u64,
-    }
+pub(crate) fn parse_reading_snapshot(result: &str) -> Option<ReadingSnapshot> {
+    serde_json::from_str(result).ok()
+}
 
+pub(crate) fn capture_reading_before_exit(app: &AppHandle, code: i32) {
     let (send, receive) = std::sync::mpsc::channel();
     for site in site_settings::all(app) {
         let Some(window) = app.get_webview_window(&site.label()) else {
@@ -537,7 +577,7 @@ pub(crate) fn capture_reading_before_exit(app: &AppHandle, code: i32) {
         let _ = window.eval_with_callback(
             "window.__linuxdo_desktop_capture_reading?.() ?? null",
             move |result| {
-                let snapshot = serde_json::from_str::<Snapshot>(&result).ok();
+                let snapshot = parse_reading_snapshot(&result);
                 let _ = send.send((site, snapshot));
             },
         );
@@ -554,9 +594,10 @@ pub(crate) fn capture_reading_before_exit(app: &AppHandle, code: i32) {
                 let _ = accept_reading_snapshot(
                     &app,
                     &site.label(),
-                    &snapshot.url,
-                    snapshot.scroll_y,
-                    snapshot.revision,
+                    &snapshot,
+                    // This is a fresh capture of the document currently in the
+                    // WebView, so it may reactivate that document on exit.
+                    true,
                 );
             }
         }
@@ -573,6 +614,135 @@ pub(crate) fn is_preloading(app: &AppHandle, site: Site) -> bool {
         .contains(&site)
 }
 
+pub(crate) fn finish_preloading(app: &AppHandle, site: Site) -> bool {
+    let finished = app
+        .state::<SharedState>()
+        .lock()
+        .unwrap()
+        .preloading
+        .remove(&site);
+    if finished {
+        let active = app.state::<SharedState>().lock().unwrap().active;
+        enforce_background_limit(app, active);
+    }
+    finished
+}
+
+fn is_active_site_window(app: &AppHandle, site: Site) -> bool {
+    let active = app
+        .try_state::<SharedState>()
+        .is_some_and(|state| state.lock().unwrap().active == site);
+    active
+        && app
+            .get_webview_window(&site.label())
+            .is_some_and(|window| window.is_visible().unwrap_or(false))
+}
+
+pub(crate) fn enforce_background_limit(app: &AppHandle, target: Site) {
+    for site in current_background_victims(app, target) {
+        let active = app
+            .try_state::<SharedState>()
+            .is_some_and(|state| state.lock().unwrap().active == site);
+        let Some(window) = app.get_webview_window(&site.label()) else {
+            continue;
+        };
+        if active || window.is_visible().unwrap_or(false) {
+            continue;
+        }
+        let callback_app = app.clone();
+        let callback_window = window.clone();
+        if let Err(error) = window.eval_with_callback(
+            "window.__linuxdo_desktop_capture_reading?.() ?? null",
+            move |result| {
+                if let Some(snapshot) = parse_reading_snapshot(&result) {
+                    let _ = accept_reading_snapshot(&callback_app, &site.label(), &snapshot, true);
+                }
+                // Re-check both visibility and the latest configured victim set
+                // before acting on an asynchronously scheduled eviction.
+                let active_site = callback_app
+                    .try_state::<SharedState>()
+                    .map(|state| state.lock().unwrap().active);
+                let is_active = active_site == Some(site);
+                if is_active
+                    || callback_window.is_visible().unwrap_or(false)
+                    || !current_background_victims(&callback_app, active_site.unwrap_or(site))
+                        .contains(&site)
+                {
+                    return;
+                }
+                if let Err(error) = callback_window.destroy() {
+                    eprintln!("Could not suspend background site: {error}");
+                    return;
+                }
+                callback_app
+                    .state::<SharedState>()
+                    .lock()
+                    .unwrap()
+                    .recent_sites
+                    .retain(|recent| *recent != site);
+            },
+        ) {
+            eprintln!("Could not capture background reading position: {error}");
+        }
+    }
+}
+
+fn current_background_victims(app: &AppHandle, target: Site) -> Vec<Site> {
+    let (recent, configured, preloading, limit) = {
+        let shared = app.state::<SharedState>();
+        let state = shared.lock().unwrap();
+        (
+            state.recent_sites.clone(),
+            state.sites.all().collect::<Vec<_>>(),
+            state.preloading.clone(),
+            state.sites.background_limit,
+        )
+    };
+    if limit == 0 {
+        return Vec::new();
+    }
+    let hidden = configured
+        .iter()
+        .copied()
+        .filter(|site| *site != target && !preloading.contains(site))
+        .filter(|site| {
+            app.get_webview_window(&site.label())
+                .is_some_and(|window| !window.is_visible().unwrap_or(false))
+        })
+        .collect::<Vec<_>>();
+    background_victims(&recent, &configured, &hidden, target, limit)
+}
+
+fn background_victims(
+    recent: &[Site],
+    configured: &[Site],
+    hidden: &[Site],
+    target: Site,
+    limit: usize,
+) -> Vec<Site> {
+    let hidden = hidden
+        .iter()
+        .copied()
+        .filter(|site| *site != target)
+        .collect::<Vec<_>>();
+    if limit == 0 || hidden.len() <= limit {
+        return Vec::new();
+    }
+    let excess = hidden.len() - limit;
+    recent
+        .iter()
+        .copied()
+        .chain(
+            configured
+                .iter()
+                .copied()
+                .filter(|site| !recent.contains(site)),
+        )
+        .filter(|site| hidden.contains(site))
+        .take(excess)
+        .collect()
+}
+
 pub(crate) fn refresh_window_site_options(window: &WebviewWindow) {
     let shared = window.app_handle().state::<SharedState>();
     let state = shared.lock().unwrap();
@@ -586,6 +756,24 @@ pub(crate) fn refresh_window_site_options(window: &WebviewWindow) {
     let title = state.sites.title(site);
     drop(state);
     let _ = window.set_title(&title);
+    let site_page = window
+        .url()
+        .ok()
+        .as_ref()
+        .and_then(|url| site_settings::locate(window.app_handle(), url))
+        == Some(site);
+    if !site_page {
+        let _ = window.eval(
+            "window.__linuxdo_desktop_site_page = false; \
+             delete window.__linuxdo_desktop_site; \
+             delete window.__linuxdo_desktop_site_options; \
+             delete window.__linuxdo_desktop_opened_sites; \
+             delete window.__linuxdo_desktop_initial_scroll_url; \
+             window.__linuxdo_desktop_refresh_sites?.();",
+        );
+        return;
+    }
+    let _ = window.eval("window.__linuxdo_desktop_site_page = true;");
     let home = serde_json::to_string(home.as_str()).unwrap();
     let _ = window.eval(format!(
         "window.__linuxdo_desktop_site = {home}; window.__linuxdo_desktop_site_options = {options}; window.__linuxdo_desktop_opened_sites = {tabs}; window.__linuxdo_desktop_refresh_sites?.();"
@@ -597,5 +785,56 @@ pub(crate) fn refresh_site_options(app: &AppHandle) {
         if let Some(window) = app.get_webview_window(&site.label()) {
             refresh_window_site_options(&window);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn geometry_candidates_keep_the_outgoing_site_during_replacement() {
+        let mut state = crate::settings::default_settings();
+        state.opened_sites.push(Site::LinuxDo);
+        state.sites = crate::site_settings::SiteSettings::from_saved(Some(&serde_json::json!({
+            "custom": [{"id": 1, "title": "New", "url": "https://new.example.org"}],
+            "removed_built_in": ["linuxdo", "juejin", "v2ex", "nodeseek", "segmentfault"]
+        })))
+        .unwrap();
+
+        let candidates = window_site_candidates(&state);
+        assert!(candidates.contains(&Site::LinuxDo));
+        assert!(candidates.contains(&Site::Custom(1)));
+    }
+
+    #[test]
+    fn startup_scroll_restore_uses_the_requested_urls_own_position() {
+        let mut state = crate::settings::default_settings();
+        let first = "https://linux.do/t/topic/123".parse().unwrap();
+        let next = "https://linux.do/t/topic/456".parse().unwrap();
+        crate::settings::record_reading_position_at(&mut state, Site::LinuxDo, first, Some(800), 1);
+        crate::settings::record_reading_position_at(&mut state, Site::LinuxDo, next, Some(600), 2);
+        let first = "https://linux.do/t/topic/123".parse().unwrap();
+        let next = "https://linux.do/t/topic/456".parse().unwrap();
+
+        assert_eq!(restored_scroll_y(&state, Site::LinuxDo, &first, true), 800);
+        assert_eq!(restored_scroll_y(&state, Site::LinuxDo, &next, true), 600);
+        assert_eq!(restored_scroll_y(&state, Site::LinuxDo, &first, false), 0);
+    }
+
+    #[test]
+    fn background_limit_evicts_the_least_recent_hidden_windows() {
+        let recent = [Site::LinuxDo, Site::Juejin];
+        let configured = [Site::LinuxDo, Site::Juejin, Site::V2ex, Site::NodeSeek];
+        let hidden = [Site::LinuxDo, Site::Juejin, Site::V2ex];
+        assert_eq!(
+            background_victims(&recent, &configured, &hidden, Site::NodeSeek, 1),
+            vec![Site::LinuxDo, Site::Juejin]
+        );
+        assert!(background_victims(&recent, &configured, &hidden, Site::NodeSeek, 0).is_empty());
+        assert_eq!(
+            background_victims(&recent, &configured, &hidden, Site::LinuxDo, 1),
+            vec![Site::Juejin]
+        );
     }
 }

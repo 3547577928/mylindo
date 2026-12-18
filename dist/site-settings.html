@@ -98,6 +98,7 @@
       backdrop-filter: blur(20px) saturate(180%);
     }
     footer .messages { display: grid; gap: 2px; min-width: 0; }
+    footer .actions { display: flex; align-items: center; gap: 8px; }
     #storage-warning { color: var(--danger); }
 
     fieldset:disabled { opacity: .6; }
@@ -124,6 +125,14 @@
             <label for="enabled">启动时预加载</label>
             <input type="checkbox" id="enabled" class="switch" role="switch" aria-describedby="preload-help">
             <p id="preload-help">下次启动时提前加载勾选的站点，加快首次切换，也会增加内存和网络用量。</p>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="preference">
+            <label for="background-limit">后台保活窗口</label>
+            <input type="number" id="background-limit" class="input" min="0" max="20" step="1" value="0" aria-describedby="background-help">
+            <p id="background-help">不含当前站点，可填 0–20；0 表示不限制。切站时休眠最久未用的隐藏窗口，重开后保留页面和阅读位置，但不保留该窗口的前进/后退历史。</p>
           </div>
         </section>
 
@@ -165,7 +174,10 @@
         <p id="status" class="status" role="status"></p>
         <p id="storage-warning" class="status" role="status" hidden></p>
       </div>
-      <button type="submit" id="save" class="btn btn-primary" disabled>保存设置</button>
+      <div class="actions">
+        <button type="button" id="restore-backup" class="btn" disabled>恢复上一版并重启</button>
+        <button type="submit" id="save" class="btn btn-primary" disabled>保存设置</button>
+      </div>
     </footer>
   </form>
 </body>

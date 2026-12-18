@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
@@ -8,10 +9,14 @@ const script = readFileSync(new URL('../src-tauri/src/site_toolbar.js', import.m
 function createHarness() {
   let saved = { url: '', y: 0 };
   const reports = [];
+  const readingReports = [];
   let failNextUrl = false;
-  let lastRevision = 0;
+  let activeReadingDocument;
+  let lastActivationOrder = 0;
+  const readingSequences = new Map();
   let now = 0;
   const scrollResponses = new Map();
+  const activationResponses = [];
   const themeReports = [];
   const controlRefreshes = [];
   const historySteps = [];
@@ -39,14 +44,19 @@ function createHarness() {
     });
     Object.assign(document, {
       body: makeElement(), documentElement: makeElement(), createElement: makeElement, readyState: 'complete',
+      hidden: false,
     });
     const frames = [];
     const timers = new Map();
     const resizeObservers = new Set();
-    const fire = (type, fields = {}) =>
-      window.dispatchEvent(Object.assign(new Event(type, { cancelable: true }), fields));
+    const fire = (type, fields = {}) => {
+      if (type === 'pagehide') document.hidden = true;
+      if (type === 'pageshow') document.hidden = false;
+      return window.dispatchEvent(Object.assign(new Event(type, { cancelable: true }), fields));
+    };
     Object.assign(window, {
       location, top: window, scrollY: 0, navigation, matchMedia: () => new EventTarget(),
+      crypto: { randomUUID },
       open(url, target) { browserOpens.push({ url, target }); },
       history: {
         pushState(_state, _title, url) { location.href = url; },
@@ -56,7 +66,7 @@ function createHarness() {
       __linuxdo_desktop_native_history: nativeHistory,
       __linuxdo_desktop_initial_scroll_url: initialOffset === undefined ? undefined : location.href,
       __TAURI_INTERNALS__: {
-        async invoke(command, { url, scrollY, revision, dark, forward } = {}) {
+        async invoke(command, { url, scrollY, documentId, sequence, activationOrder, activate, dark, forward } = {}) {
           if (command === 'navigate_history') historySteps.push(forward);
           if (command === 'switch_site') siteSwitches.push(url);
           if (command === 'open_current_page_in_browser') browserOpens.push({ url: location.href });
@@ -70,13 +80,25 @@ function createHarness() {
           }
           if (command !== 'report_site_url') return;
           reports.push({ url, scrollY });
+          readingReports.push({ url, scrollY, documentId, sequence, activationOrder, activate });
           if (failNextUrl) {
             failNextUrl = false;
             throw Error('simulated rejected IPC');
           }
+          if (activate && activationResponses.length) await activationResponses.shift()();
           if (scrollResponses.has(scrollY)) await scrollResponses.get(scrollY)();
-          if (revision <= lastRevision) return;
-          lastRevision = revision;
+          if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(documentId) ||
+              !Number.isSafeInteger(sequence) || sequence < 1 ||
+              sequence <= (readingSequences.get(documentId) ?? 0) ||
+              (activate && (!Number.isSafeInteger(activationOrder) || activationOrder < 1 ||
+                activationOrder <= lastActivationOrder)) ||
+              (!activate && activationOrder !== undefined) ||
+              (!activate && activeReadingDocument !== documentId)) return;
+          if (activate) {
+            activeReadingDocument = documentId;
+            lastActivationOrder = activationOrder;
+          }
+          readingSequences.set(documentId, sequence);
           if (saved.url !== url) saved = { url, y: 0 };
           if (scrollY !== undefined) saved.y = scrollY;
         },
@@ -112,6 +134,7 @@ function createHarness() {
     newPage,
     get saved() { return saved; },
     reports,
+    readingReports,
     scrollResponses,
     themeReports,
     controlRefreshes,
@@ -120,6 +143,7 @@ function createHarness() {
     browserOpens,
     rejectNextUrl() { failNextUrl = true; },
     rejectNextTheme() { failNextTheme = true; },
+    delayNextActivation(response) { activationResponses.push(response); },
   };
 }
 
@@ -130,7 +154,7 @@ test('cached back and forward save the restored URL and scroll position', async 
   list.scroll(700);
   await list.flush();
   assert.deepEqual(harness.saved, { url: list.location.href, y: 700 });
-  assert.equal(harness.reports.filter(report => report.scrollY === undefined).length, 1);
+  assert.equal(harness.reports.filter(report => report.scrollY === undefined).length, 0);
   list.fire('pagehide', { persisted: true });
 
   const topic = harness.newPage('t/topic/123');
@@ -174,7 +198,7 @@ test('same-URL history changes refresh native controls without saving another UR
   page.fire('popstate', { state: { page: 1 } });
   await page.flush();
   assert.deepEqual(harness.controlRefreshes, [href, href, href]);
-  assert.deepEqual(harness.reports, [{ url: href, scrollY: undefined }]);
+  assert.deepEqual(harness.reports, [{ url: href, scrollY: 0 }]);
 });
 
 test('the toolbar leaves history shortcuts to the native menu and sends one step per button click', () => {
@@ -248,6 +272,15 @@ test('the external browser button keeps the new-window route for other origins',
   assert.deepEqual(harness.browserOpens, [{ url: location.href, target: '_blank' }]);
 });
 
+test('a missing site home shows a hint instead of navigating to undefined', () => {
+  const page = createHarness().newPage('latest', undefined, { sitePage: false });
+  let assigned = false;
+  page.location.assign = () => { assigned = true; };
+  page.controls.get('open-site-home').dispatchEvent(new Event('click'));
+  assert.equal(assigned, false);
+  assert.match(page.controls.get('notice-text').textContent, /应用菜单「站点」/);
+});
+
 test('save confirmation expires independently of settings and recovery notices', async () => {
   const page = createHarness().newPage('latest');
   const notify = page.window.__linuxdo_desktop_notice;
@@ -285,6 +318,7 @@ test('partial layout cannot overwrite a saved offset and delayed growth restores
   page.scroll(500);
   await page.flush();
   assert.equal(harness.saved.y, 8500);
+  assert.equal(harness.reports.at(-1).scrollY, undefined);
 
   const root = page.document.scrollingElement = { scrollHeight: 1500, clientHeight: 500 };
   page.window.scrollTo = ({ top }) => page.scroll(Math.min(top, root.scrollHeight - root.clientHeight));
@@ -301,6 +335,20 @@ test('partial layout cannot overwrite a saved offset and delayed growth restores
   await page.flush();
   assert.equal(page.window.scrollY, 8500);
   assert.equal(page.window.__linuxdo_desktop_capture_reading().scrollY, 8500);
+});
+
+test('an explicit same-URL document clears the old offset even before scrolling', async () => {
+  const harness = createHarness();
+  const first = harness.newPage('t/topic/123');
+  first.scroll(8500);
+  await first.flush();
+  assert.equal(harness.saved.y, 8500);
+
+  const explicit = harness.newPage('t/topic/123');
+  await explicit.flush();
+  assert.deepEqual(harness.reports.at(-1), { url: explicit.location.href, scrollY: 0 });
+  assert.deepEqual(harness.saved, { url: explicit.location.href, y: 0 });
+  assert.equal(explicit.window.__linuxdo_desktop_capture_reading().scrollY, 0);
 });
 
 test('a later document at the initial URL releases the unused restore guard', async () => {
@@ -372,6 +420,8 @@ test('refocusing retries a rejected URL report without requiring a scroll', asyn
   page.fire('focus');
   await page.flush();
   assert.deepEqual(harness.saved, { url: page.location.href, y: 0 });
+  assert.equal(harness.readingReports.at(-1).activate, true);
+  assert.ok(harness.readingReports.at(-1).activationOrder > harness.readingReports[0].activationOrder);
 });
 
 test('an unanswered scroll report does not block cached back navigation', async () => {
@@ -419,16 +469,97 @@ test('refocus does not retry a failed position behind the latest position', asyn
   assert.equal(harness.reports.filter(report => report.scrollY === 250).length, 1);
 });
 
+test('document generations use independent sequences and browser activation orders', async () => {
+  const harness = createHarness();
+  const first = harness.newPage('latest');
+  first.scroll(900);
+  await first.flush();
+
+  const nextPage = harness.newPage('t/topic/123');
+  await nextPage.flush();
+  const [initial, scroll, nextDocument] = harness.readingReports;
+  assert.notEqual(initial.documentId, nextDocument.documentId);
+  assert.deepEqual([initial.sequence, scroll.sequence, nextDocument.sequence], [1, 2, 1]);
+  assert.deepEqual([initial.activate, scroll.activate, nextDocument.activate], [true, false, true]);
+  assert.ok(nextDocument.activationOrder > initial.activationOrder);
+  assert.equal(scroll.activationOrder, undefined);
+  assert.deepEqual(harness.saved, { url: nextPage.location.href, y: 0 });
+
+  nextPage.scroll(300);
+  await nextPage.flush();
+  assert.deepEqual(harness.saved, { url: nextPage.location.href, y: 300 });
+});
+
+test('a stale activation cannot replace a newer same-URL document but pageshow can restore it', async () => {
+  const harness = createHarness();
+  let releaseOldActivation;
+  const oldActivation = new Promise(resolve => { releaseOldActivation = resolve; });
+  const oldPage = harness.newPage('t/topic/123');
+  harness.delayNextActivation(() => oldActivation);
+  await oldPage.flush();
+  oldPage.fire('pagehide', { persisted: true });
+
+  const visible = harness.newPage('t/topic/123');
+  await visible.flush();
+  assert.ok(harness.readingReports[0].activationOrder < harness.readingReports[1].activationOrder);
+
+  releaseOldActivation();
+  await oldPage.flush();
+  oldPage.scroll(900);
+  await oldPage.flush();
+  assert.deepEqual(harness.saved, { url: visible.location.href, y: 0 });
+
+  oldPage.fire('pageshow', { persisted: true });
+  await oldPage.flush();
+  assert.equal(harness.saved.y, 900);
+  assert.equal(harness.readingReports.at(-1).documentId, harness.readingReports[0].documentId);
+  assert.equal(harness.readingReports.at(-1).sequence, 3);
+  assert.ok(harness.readingReports.at(-1).activationOrder > harness.readingReports[1].activationOrder);
+});
+
+test('a delayed same-URL document request cannot restore its hidden snapshot', async () => {
+  const harness = createHarness();
+  const oldPage = harness.newPage('t/topic/123');
+  await oldPage.flush();
+  let releaseOldScroll;
+  const oldScroll = new Promise(resolve => { releaseOldScroll = resolve; });
+  harness.scrollResponses.set(900, () => oldScroll);
+  oldPage.scroll(900);
+  await oldPage.flush();
+  oldPage.fire('pagehide', { persisted: true });
+
+  const visible = harness.newPage('t/topic/123');
+  await visible.flush();
+  assert.equal(harness.saved.y, 0);
+  assert.ok(harness.readingReports[1].sequence > harness.readingReports[2].sequence);
+
+  releaseOldScroll();
+  await oldPage.flush();
+  assert.equal(harness.saved.y, 0);
+  assert.equal(harness.reports.filter(report => report.scrollY === 900).length, 1);
+
+  oldPage.fire('pageshow', { persisted: true });
+  await oldPage.flush();
+  assert.equal(harness.saved.y, 900);
+  assert.equal(harness.readingReports.at(-1).documentId, harness.readingReports[0].documentId);
+  assert.equal(harness.readingReports.at(-1).sequence, 3);
+  assert.equal(harness.readingReports.at(-1).activate, true);
+});
+
 test('quit capture reads the current offset before the scroll timer runs', async () => {
   const harness = createHarness();
   const page = harness.newPage('latest');
   await page.flush();
-  assert.equal(page.window.__linuxdo_desktop_capture_reading().scrollY, undefined);
+  const initialCapture = page.window.__linuxdo_desktop_capture_reading();
+  assert.equal(initialCapture.scrollY, 0);
   page.scroll(800);
   assert.equal(harness.saved.y, 0);
   const captured = page.window.__linuxdo_desktop_capture_reading();
   assert.equal(captured.url, page.location.href);
   assert.equal(captured.scrollY, 800);
+  assert.equal(captured.documentId, harness.readingReports[0].documentId);
+  assert.equal(captured.sequence, initialCapture.sequence + 1);
+  assert.ok(captured.activationOrder > initialCapture.activationOrder);
   page.scroll(0);
   assert.equal(page.window.__linuxdo_desktop_capture_reading().scrollY, 0);
 });

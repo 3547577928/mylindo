@@ -1,13 +1,16 @@
 const form = document.getElementById('settings');
 const fields = document.getElementById('fields');
 const save = document.getElementById('save');
+const restoreBackup = document.getElementById('restore-backup');
 const enabled = document.getElementById('enabled');
+const backgroundLimit = document.getElementById('background-limit');
 const builtIn = document.getElementById('built-in');
 const custom = document.getElementById('custom');
 const customEmpty = document.getElementById('custom-empty');
 const status = document.getElementById('status');
 const addButton = document.getElementById('add');
 const removedBuiltIn = new Set();
+let backupAvailable = false;
 
 window.showStorageWarning = (message) => {
   const warning = document.getElementById('storage-warning');
@@ -120,6 +123,7 @@ function builtInRow(key, title, preload, removed = false) {
 function render(settings) {
   const preload = new Set(settings.preload);
   enabled.checked = settings.preload_enabled;
+  backgroundLimit.value = String(settings.background_limit ?? 0);
   builtIn.replaceChildren();
   removedBuiltIn.clear();
   for (const [key] of settings.removed_built_in) removedBuiltIn.add(key);
@@ -149,7 +153,7 @@ form.addEventListener('submit', async (event) => {
       preload: preload.checked,
     };
   });
-  fields.disabled = save.disabled = true;
+  fields.disabled = save.disabled = restoreBackup.disabled = true;
   setStatus('正在保存…');
   try {
     render(await invoke('save_site_settings', {
@@ -157,12 +161,27 @@ form.addEventListener('submit', async (event) => {
       removedBuiltIn: Array.from(removedBuiltIn),
       preload: Array.from(builtIn.querySelectorAll('input:checked'), (input) => input.value),
       preloadEnabled: enabled.checked,
+      backgroundLimit: Number(backgroundLimit.value),
     }));
     setStatus('设置已应用。预加载设置将在下次启动生效。', 'ok');
   } catch (error) {
     setStatus(String(error), 'error');
   } finally {
     fields.disabled = save.disabled = false;
+    restoreBackup.disabled = !backupAvailable;
+  }
+});
+
+restoreBackup.addEventListener('click', async () => {
+  if (!window.confirm('将恢复上一次保存前的设置并重启应用。当前未保存的修改会丢失，是否继续？')) return;
+  fields.disabled = save.disabled = restoreBackup.disabled = true;
+  setStatus('正在恢复备份…');
+  try {
+    await invoke('restore_settings_backup');
+  } catch (error) {
+    setStatus(String(error), 'error');
+    fields.disabled = save.disabled = false;
+    restoreBackup.disabled = !backupAvailable;
   }
 });
 
@@ -170,3 +189,8 @@ invoke('get_site_settings').then((settings) => {
   render(settings);
   fields.disabled = save.disabled = false;
 }, () => { setStatus('无法读取站点设置。请重新打开设置窗口。', 'error'); });
+
+invoke('settings_backup_available').then((available) => {
+  backupAvailable = available;
+  restoreBackup.disabled = !available;
+}, () => { restoreBackup.disabled = true; });

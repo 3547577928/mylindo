@@ -153,7 +153,7 @@ async function load() {
     entries = [];
     list.replaceChildren();
     setHidden(empty, true);
-    status.textContent = '无法读取稍后读。请检查应用数据目录中的 reading-list.json，然后重启应用。';
+    status.textContent = '无法读取稍后读。修复 reading-list.json 后重新聚焦此窗口即可重试，无需重启。';
     if (status.dataset) status.dataset.tone = 'error';
     syncCounts();
   }

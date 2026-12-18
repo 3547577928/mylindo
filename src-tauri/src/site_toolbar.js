@@ -461,7 +461,14 @@
     const openHome = shadow.getElementById('open-site-home');
     const openExternal = shadow.getElementById('open-external');
     retryLoad.addEventListener('click', () => window.location.reload());
-    openHome.addEventListener('click', () => window.location.assign(window.__linuxdo_desktop_site));
+    openHome.addEventListener('click', () => {
+      const home = window.__linuxdo_desktop_site;
+      if (!home) {
+        window.__linuxdo_desktop_notice('site', '请通过应用菜单「站点」切换站点。');
+        return;
+      }
+      window.location.assign(home);
+    });
     openExternal.addEventListener('click', () => {
       if (window.__linuxdo_desktop_site_page) {
         window.__linuxdo_desktop_notice('external', null);
@@ -544,17 +551,27 @@
     let observedUrl = '';
     let scrollTimer;
     let pendingScroll;
-    let observedScroll = false;
-    let latestReport;
-    let lastRevision = 0;
+    const documentId = (() => {
+      if (typeof window.crypto?.randomUUID === 'function') return window.crypto.randomUUID();
+      // UUID v4 fallback for WebViews without randomUUID. Never substitute
+      // Math.random: generation identity must not be predictable or reusable.
+      const bytes = new Uint8Array(16);
+      window.crypto.getRandomValues(bytes);
+      bytes[6] = (bytes[6] & 0x0f) | 0x40;
+      bytes[8] = (bytes[8] & 0x3f) | 0x80;
+      const hex = [...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('');
+      return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+    })();
+    let readingSequence = 0;
+    const nextReadingSequence = () => ++readingSequence;
     const timeOrigin = Number.isFinite(performance.timeOrigin)
       ? performance.timeOrigin
       : Date.now() - performance.now();
-    const nextRevision = () => {
-      // Compare snapshots across documents in the same WebView, including cached pages.
-      const now = Math.round((timeOrigin + performance.now()) * 1000);
-      lastRevision = Math.max(now, lastRevision + 1);
-      return lastRevision;
+    let lastActivationOrder = 0;
+    const nextActivationOrder = () => {
+      const browserNow = Math.max(1, Math.round((timeOrigin + performance.now()) * 1000));
+      lastActivationOrder = Math.max(browserNow, lastActivationOrder + 1);
+      return lastActivationOrder;
     };
     const captureScroll = () => ({
       url: location.href,
@@ -566,51 +583,55 @@
       // The initial page may still be waiting to restore its saved offset.
       return {
         url,
-        scrollY: restoreUrl !== url && (scrollY > 0 || observedScroll) ? scrollY : undefined,
-        revision: nextRevision(),
+        scrollY: restoreUrl === url ? undefined : scrollY,
+        documentId,
+        sequence: nextReadingSequence(),
+        activationOrder: nextActivationOrder(),
       };
     };
-    const reportReadingState = (snapshot) => {
+    const reportReadingState = (snapshot, activate = false) => {
       if (snapshot.url !== location.href) return;
-      const report = { snapshot, acknowledged: false };
-      latestReport = report;
-      const payload = { ...snapshot, revision: nextRevision() };
-      Promise.resolve().then(() => invoke('report_site_url', payload)).then(() => {
-        report.acknowledged = true;
-      }, (error) => {
+      const payload = {
+        ...snapshot,
+        documentId,
+        sequence: nextReadingSequence(),
+        activationOrder: activate ? nextActivationOrder() : undefined,
+        activate,
+      };
+      Promise.resolve().then(() => invoke('report_site_url', payload)).catch((error) => {
         console.warn('Could not save reading position:', error);
       });
     };
-    const retryReadingState = () => {
-      if (pendingScroll) {
-        reportScroll();
-      } else if (latestReport && !latestReport.acknowledged) {
-        const { snapshot } = latestReport;
-        if (snapshot.url === location.href) {
-          reportReadingState(snapshot.scrollY === undefined ? snapshot : captureScroll());
-        }
-      }
+    const activateReadingState = () => {
+      clearTimeout(scrollTimer);
+      scrollTimer = undefined;
+      pendingScroll = false;
+      if (!window.__linuxdo_desktop_site_page) return;
+      const href = location.href;
+      reportReadingState(restoreUrl === href ? { url: href } : captureScroll(), true);
     };
-    const reportUrl = (restored) => {
+    const reportUrl = (restored = false) => {
       const href = window.location.href;
-      // A cached document retains its last reported URL even after another
-      // document has become the site's saved page.
-      if (!restored && href === observedUrl) return;
+      const initial = observedUrl === '';
+      // Same-URL history entries only change native navigation controls. The
+      // current document is already active; BFCache pageshow is the exception
+      // because another document may have owned the site meanwhile.
+      if (!initial && !restored && href === observedUrl) return;
       reportScroll();
-      const sameDocument = observedUrl !== '';
       if (href !== observedUrl) {
-        observedScroll = false;
         if (restoreUrl !== href) cancelScrollRestore();
       }
       observedUrl = href;
       if (window.__linuxdo_desktop_site_page) {
-        if (sameDocument || restored) {
+        if (!initial) {
           requestAnimationFrame(() => {
             if (location.href !== href) return;
-            reportReadingState(restoreUrl === href ? { url: href } : captureScroll());
+            reportReadingState(restoreUrl === href ? { url: href } : captureScroll(), true);
           });
         } else {
-          reportReadingState({ url: href });
+          reportReadingState(restoreUrl === href
+            ? { url: href }
+            : { url: href, scrollY: 0 }, true);
         }
       }
     };
@@ -624,7 +645,6 @@
     };
     const queueScrollReport = () => {
       if (!window.__linuxdo_desktop_site_page || location.href !== observedUrl || restoreUrl === observedUrl) return;
-      observedScroll = true;
       pendingScroll = true;
       if (scrollTimer === undefined) scrollTimer = setTimeout(reportScroll, 400);
     };
@@ -634,10 +654,12 @@
     });
     document.addEventListener('visibilitychange', () => {
       if (document.hidden && scrollTimer !== undefined) reportScroll();
-      if (!document.hidden) retryReadingState();
+      if (!document.hidden) activateReadingState();
     });
     window.addEventListener('focus', () => {
-      retryReadingState();
+      // A focus retry is also an explicit visibility activation. Async
+      // completion handlers never activate their document themselves.
+      activateReadingState();
       queuePageTheme(pendingThemeReport !== undefined);
     });
     const updateAddress = (event) => {

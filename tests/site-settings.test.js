@@ -80,7 +80,7 @@ function findButton(root, label) {
 
 test('restoring one built-in site preserves other removals and custom edits', async () => {
   const ids = [
-    'settings', 'fields', 'save', 'enabled', 'built-in', 'custom', 'custom-empty', 'status',
+    'settings', 'fields', 'save', 'restore-backup', 'enabled', 'background-limit', 'built-in', 'custom', 'custom-empty', 'status',
     'add', 'storage-warning',
   ];
   const elements = Object.fromEntries(ids.map(id => [id, new Element(id === 'settings' ? 'form' : 'div')]));
@@ -94,12 +94,14 @@ test('restoring one built-in site preserves other removals and custom edits', as
     custom: [{ id: 7, title: 'Example', url: 'https://example.com/' }],
     preload: ['linuxdo'],
     preload_enabled: true,
+    background_limit: 2,
   };
   const saves = [];
   const window = {
     __TAURI_INTERNALS__: {
       async invoke(command, args) {
         if (command === 'get_site_settings') return initial;
+        if (command === 'settings_backup_available') return false;
         if (command === 'save_site_settings') {
           saves.push(args);
           return {
@@ -132,4 +134,5 @@ test('restoring one built-in site preserves other removals and custom edits', as
   assert.deepEqual(Array.from(saves[0].removedBuiltIn), ['nodeseek']);
   assert.equal(saves[0].custom[0].title, 'Edited example');
   assert.deepEqual(Array.from(saves[0].preload), ['linuxdo']);
+  assert.equal(saves[0].backgroundLimit, 2);
 });
