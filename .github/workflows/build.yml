@@ -212,6 +212,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
+          projectPath: src-tauri
+          tauriScript: npx --prefix .. tauri
           tagName: ${{ needs.version.outputs.tag }}
           releaseName: "LinuxDo Desktop ${{ needs.version.outputs.tag }}"
           releaseBody: "See the assets to download and install."
