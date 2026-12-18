@@ -209,16 +209,14 @@ fn apply_reading_snapshot(
         {
             return false;
         }
-    } else {
-        if snapshot.activation_order.is_some()
-            || state
-                .active_reading_documents
-                .get(&site)
-                .map(String::as_str)
-                != Some(document_id)
-        {
-            return false;
-        }
+    } else if snapshot.activation_order.is_some()
+        || state
+            .active_reading_documents
+            .get(&site)
+            .map(String::as_str)
+            != Some(document_id)
+    {
+        return false;
     }
 
     if activate {
